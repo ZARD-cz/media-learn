@@ -160,8 +160,10 @@ module.exports = class VideoCapturePlugin extends Plugin {
     try {
       const args = ['-X', 'utf8', script, '--port', String(port)];
       if (this.settings.cookieFile && fs.existsSync(this.settings.cookieFile)) args.push('--cookies', this.settings.cookieFile);
-      spawn(pyw, args, { detached: true, stdio: 'ignore', windowsHide: true, cwd: path.dirname(script) }).unref();
-      logLine('spawned server');
+      const srvLog = path.join(path.dirname(script), 'media_server.log');
+      const fd = fs.openSync(srvLog, 'a');
+      spawn(pyw, args, { detached: true, stdio: ['ignore', fd, fd], windowsHide: true, cwd: path.dirname(script) }).unref();
+      logLine('spawned server: ' + pyw + ' ' + args.join(' '));
     } catch (e) { logLine('spawn error ' + e); return false; }
     for (let i = 0; i < 16; i++) {
       await new Promise((r) => setTimeout(r, 500));
@@ -176,8 +178,13 @@ module.exports = class VideoCapturePlugin extends Plugin {
       const pidFile = path.join(path.dirname(this.settings.serverScript), 'media_server.pid');
       if (fs.existsSync(pidFile)) {
         const pid = fs.readFileSync(pidFile, 'utf8').trim();
-        if (pid) { spawn('taskkill', ['/PID', pid, '/F'], { stdio: 'ignore', windowsHide: true }); logLine('taskkill ' + pid); await new Promise((r) => setTimeout(r, 1200)); }
+        if (pid) { spawn('taskkill', ['/PID', pid, '/F'], { stdio: 'ignore', windowsHide: true }); logLine('taskkill pid ' + pid); }
       }
+      const port = this.settings.serverPort;
+      const ps = "Get-NetTCPConnection -LocalPort " + port + " -State Listen -ErrorAction SilentlyContinue | ForEach-Object { Stop-Process -Id $_.OwningProcess -Force -ErrorAction SilentlyContinue }";
+      spawn('powershell.exe', ['-NoProfile', '-Command', ps], { stdio: 'ignore', windowsHide: true });
+      await new Promise((r) => setTimeout(r, 2200));
+      logLine('port ' + port + ' cleared');
     } catch (e) { logLine('killOld error ' + e); }
   }
 

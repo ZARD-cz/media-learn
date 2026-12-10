@@ -85,9 +85,9 @@ class VideoPlayerView extends ItemView {
       if (!drawer.classList.contains('closed') && this.segs.length === 0) await this.loadSubs();
     };
     bDraw.onclick = toggleDrawer;
-    bShot.onclick = () => this.plugin.record(this, 'ts_shot');
-    bSubs.onclick = () => this.plugin.record(this, 'ts_subs');
-    bOnly.onclick = () => this.plugin.record(this, 'ts_only');
+    bShot.onclick = () => this.plugin.record('ts_shot');
+    bSubs.onclick = () => this.plugin.record('ts_subs');
+    bOnly.onclick = () => this.plugin.record('ts_only');
     logLine('player ready sid=' + s.sid + ' url=' + url + ' note=' + this.notePath);
   }
 

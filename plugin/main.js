@@ -129,8 +129,9 @@ class VideoPlayerView extends ItemView {
     if (idx >= 0 && this.drawer && !this.drawer.classList.contains('closed')) {
       const el = this.rows[idx].row;
       const box = this.lines;
-      const top = el.offsetTop - box.clientHeight / 2 + el.clientHeight / 2;
-      box.scrollTo({ top: Math.max(0, top), behavior: 'smooth' });
+      const top = el.offsetTop - box.offsetTop - box.clientHeight / 2 + el.clientHeight / 2;
+      const target = Math.max(0, Math.min(top, box.scrollHeight - box.clientHeight));
+      box.scrollTo({ top: target, behavior: 'smooth' });
     }
   }
 

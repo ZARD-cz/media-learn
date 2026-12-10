@@ -55,6 +55,7 @@ class PlayerView extends ItemView {
     }
     status.setText('正在打开：' + url);
     const src = 'http://127.0.0.1:' + port + '/player?url=' + encodeURIComponent(url) + '&note=' + encodeURIComponent(this.notePath);
+    logLine('opening player url=' + url + ' note=' + this.notePath);
     let frame = null;
     try {
       frame = this.contentEl.createEl('webview', { cls: 'video-capture-frame' });
@@ -110,7 +111,8 @@ module.exports = class VideoCapturePlugin extends Plugin {
     const f = this.app.workspace.getActiveFile();
     let url = '';
     if (f) { const cache = this.app.metadataCache.getFileCache(f); url = (cache && cache.frontmatter && cache.frontmatter.url) || ''; }
-    if (!url) { new Notice('当前笔记没有 url 属性（或没打开笔记）'); return; }
+    url = String(url || '').trim().replace(/^["']+|["']+$/g, '');
+    if (!url || url === 'undefined' || url === 'null') { new UrlPrompt(this, f ? f.path : '').open(); return; }
     let leaf = this.app.workspace.getLeavesOfType(VIEW_TYPE)[0];
     if (!leaf) leaf = this.app.workspace.getLeaf('tab');
     await leaf.setViewState({ type: VIEW_TYPE, active: true });
@@ -195,6 +197,28 @@ module.exports = class VideoCapturePlugin extends Plugin {
     await this.app.vault.modify(file, text);
   }
 };
+
+class UrlPrompt extends require('obsidian').Modal {
+  constructor(plugin, notePath) { super(plugin.app); this.plugin = plugin; this.notePath = notePath; }
+  onOpen() {
+    const c = this.contentEl; c.empty(); c.createEl('h3', { text: '输入视频链接' });
+    const input = c.createEl('input', { type: 'text', placeholder: 'https://www.bilibili.com/video/BV...' });
+    input.style.width = '100%';
+    c.createEl('br');
+    const btn = c.createEl('button', { text: '打开播放器' });
+    btn.onclick = async () => {
+      const url = input.value.trim();
+      if (!url) return;
+      this.close();
+      let leaf = this.plugin.app.workspace.getLeavesOfType(VIEW_TYPE)[0];
+      if (!leaf) leaf = this.plugin.app.workspace.getLeaf('tab');
+      await leaf.setViewState({ type: VIEW_TYPE, active: true });
+      if (leaf.view && leaf.view.load) await leaf.view.load(url, this.notePath);
+      this.plugin.app.workspace.revealLeaf(leaf);
+    };
+    setTimeout(() => input.focus(), 50);
+  }
+}
 
 class VideoCaptureSettings extends PluginSettingTab {
   constructor(plugin) { super(plugin.app, plugin); this.plugin = plugin; }

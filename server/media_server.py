@@ -26,8 +26,18 @@ CONFIG = {"cookies": "", "proxy": "", "max_height": 1080, "frame_format": "jpg"}
 SERVER_DIR = os.path.dirname(os.path.abspath(__file__))
 
 
+LOG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "media_server.log")
+
+
 def log(*a):
-    print(time.strftime("%H:%M:%S"), *a, flush=True)
+    msg = " ".join(str(x) for x in a)
+    line = time.strftime("%H:%M:%S") + " " + msg
+    print(line, flush=True)
+    try:
+        with open(LOG_PATH, "a", encoding="utf-8") as f:
+            f.write(time.strftime("%Y-%m-%d ") + line + "\n")
+    except OSError:
+        pass
 
 
 def ytdlp_opts(**kw):
@@ -204,7 +214,11 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/health":
                 return self._json({"ok": True, "version": 1, "sessions": len(SESSIONS)})
             if path == "/resolve":
-                sid, s = resolve(q.get("url", [""])[0])
+                try:
+                    sid, s = resolve(q.get("url", [""])[0])
+                except Exception as e:
+                    log("resolve failed", repr(e)[:300])
+                    return self._json({"ok": False, "error": "解析失败：" + str(e)[:300]}, 400)
                 return self._json({"ok": True, "session": public(s), "stream": "/stream/" + sid})
             if path.startswith("/stream/"):
                 return self.stream(path[len("/stream/"):])

@@ -60,7 +60,14 @@
   }
   function post(action){ send(action); }
   function api(path){
-    return fetch('http://127.0.0.1:8799'+path).then(function(r){ if(!r.ok) throw new Error('HTTP '+r.status); return r.json(); });
+    return fetch('http://127.0.0.1:8799'+path).then(function(r){
+      return r.text().then(function(txt){
+        var j=null; try { j=JSON.parse(txt); } catch(e) {}
+        if (!r.ok) { throw new Error((j && j.error) ? j.error : ('HTTP '+r.status+' '+(txt||'').slice(0,200))); }
+        if (!j) throw new Error('服务返回的不是 JSON：'+(txt||'').slice(0,200));
+        return j;
+      });
+    });
   }
   function err(e){ document.getElementById('stage').innerHTML='<div id="msg">'+String(e&&e.message||e)+'</div>'; }
   function near(t, win){

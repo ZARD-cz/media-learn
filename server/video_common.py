@@ -203,7 +203,8 @@ def grab_frame(stream_url, sec, out_png, platform="B站", user_agent=UA, timeout
         "-frames:v", "1",
         "-pix_fmt", "rgb24",
     ] + extra + [out_png]
-    p = subprocess.run(cmd, capture_output=True, timeout=timeout)
+    flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+    p = subprocess.run(cmd, capture_output=True, timeout=timeout, creationflags=flags)
     if p.returncode != 0 or not os.path.exists(out_png) or os.path.getsize(out_png) < 1024:
         raise RuntimeError("ffmpeg 抓帧失败：%s" % (p.stderr.decode("utf-8", "replace")[-400:]))
     return out_png

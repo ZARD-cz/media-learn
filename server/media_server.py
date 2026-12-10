@@ -139,7 +139,8 @@ def grab_frame_bytes(stream_url, referer, sec, fmt="jpg"):
     q = [] if fmt == "png" else ["-q:v", "2"]
     cmd = [ff, "-y", "-hide_banner", "-loglevel", "error"] + headers + [
         "-ss", "%.3f" % float(sec), "-i", stream_url, "-frames:v", "1", "-pix_fmt", "rgb24"] + q + [out]
-    p = subprocess.run(cmd, capture_output=True, timeout=120)
+    flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+    p = subprocess.run(cmd, capture_output=True, timeout=120, creationflags=flags)
     if p.returncode != 0 or not os.path.exists(out) or os.path.getsize(out) < 1024:
         try:
             os.remove(out)
@@ -232,7 +233,7 @@ class Handler(BaseHTTPRequestHandler):
                     data = f.read()
                 return self._bytes(data, "text/html; charset=utf-8")
             if path == "/health":
-                return self._json({"ok": True, "api": 2, "version": 1, "sessions": len(SESSIONS)})
+                return self._json({"ok": True, "api": 3, "version": 1, "sessions": len(SESSIONS)})
             if path == "/resolve":
                 try:
                     sid, s = resolve(q.get("url", [""])[0])

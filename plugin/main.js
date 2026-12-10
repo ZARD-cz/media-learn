@@ -65,6 +65,7 @@ class VideoPlayerView extends ItemView {
     v.ontimeupdate = () => {
       clock.setText(tsText(v.currentTime) + ' / ' + tsText(s.duration));
       if (this.audio && Math.abs(this.audio.currentTime - v.currentTime) > 0.4) this.audio.currentTime = v.currentTime;
+      this.syncSubs();
     };
     if (s.audio) {
       const au = stage.createEl('audio', { cls: 'vc-audio' });
@@ -77,13 +78,14 @@ class VideoPlayerView extends ItemView {
       this.audio = au;
     }
     this.video = v;
-    const drawer = c.createDiv({ cls: 'vc-drawer closed' });
+    const drawer = c.createDiv({ cls: 'vc-drawer' });
     const lines = drawer.createDiv({ cls: 'vc-lines' });
     this.drawer = drawer; this.lines = lines;
     const toggleDrawer = async () => {
       drawer.classList.toggle('closed');
       if (!drawer.classList.contains('closed') && this.segs.length === 0) await this.loadSubs();
     };
+    this.loadSubs();
     bDraw.onclick = toggleDrawer;
     bShot.onclick = () => this.plugin.record('ts_shot');
     bSubs.onclick = () => this.plugin.record('ts_subs');
@@ -100,13 +102,35 @@ class VideoPlayerView extends ItemView {
     logLine('loadSubs segments=' + this.segs.length);
     this.lines.empty();
     if (!this.segs.length) { this.lines.createDiv({ cls: 'vc-status', text: '没有字幕（B站需要 cookies，YouTube 需要代理）' }); return; }
+    this.rows = [];
     for (const sg of this.segs) {
       const row = this.lines.createDiv({ cls: 'vc-line' });
       const t = row.createEl('span', { cls: 'vc-t', text: tsText(sg.start) });
       t.onclick = () => { if (this.video) { this.video.currentTime = sg.start; this.video.play(); } };
       row.createEl('span', { cls: 'vc-x', text: sg.text });
+      this.rows.push({ row: row, sg: sg });
       const clip = row.createEl('button', { cls: 'vc-clip', text: '摘录' });
       clip.onclick = () => this.plugin.insertClip(this, sg);
+    }
+  }
+
+  syncSubs() {
+    if (!this.rows || !this.rows.length || !this.video) return;
+    const t = this.video.currentTime;
+    let idx = -1;
+    for (let i = 0; i < this.rows.length; i++) {
+      const sg = this.rows[i].sg;
+      if (t >= sg.start && t <= (sg.end || sg.start + 3)) { idx = i; break; }
+      if (sg.start <= t) idx = i; else break;
+    }
+    if (idx === this.activeIdx) return;
+    this.activeIdx = idx;
+    for (let i = 0; i < this.rows.length; i++) this.rows[i].row.classList.toggle('vc-active', i === idx);
+    if (idx >= 0 && this.drawer && !this.drawer.classList.contains('closed')) {
+      const el = this.rows[idx].row;
+      const box = this.lines;
+      const top = el.offsetTop - box.clientHeight / 2 + el.clientHeight / 2;
+      box.scrollTo({ top: Math.max(0, top), behavior: 'smooth' });
     }
   }
 
@@ -151,7 +175,7 @@ module.exports = class VideoCapturePlugin extends Plugin {
   async ensureServer() {
     const port = this.settings.serverPort;
     const h = await this.health(port);
-    if (h && h.api >= 2) return true;
+    if (h && h.api >= 3) return true;
     if (h) { logLine('old server api=' + h.api + ', restarting'); await this.killOld(); }
     const script = this.settings.serverScript;
     if (!script || !fs.existsSync(script)) { logLine('server script missing'); return false; }
@@ -168,7 +192,7 @@ module.exports = class VideoCapturePlugin extends Plugin {
     for (let i = 0; i < 16; i++) {
       await new Promise((r) => setTimeout(r, 500));
       const hh = await this.health(port);
-      if (hh && hh.api >= 2) return true;
+      if (hh && hh.api >= 3) return true;
     }
     return false;
   }

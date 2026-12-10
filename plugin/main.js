@@ -1,7 +1,8 @@
-const { Plugin, ItemView, Notice, PluginSettingTab, Setting, requestUrl, Modal } = require('obsidian');
-const { spawn } = require('child_process');
-const fs = require('fs');
-const path = require('path');
+const { Plugin, ItemView, Notice, PluginSettingTab, Setting, requestUrl, Modal, Platform } = require('obsidian');
+let spawn = null, fs = null, path = null;
+try { if (Platform.isDesktopApp) { spawn = require('child_process').spawn; fs = require('fs'); path = require('path'); } } catch (e) {}
+let API_BASE = 'http://127.0.0.1:8799';
+let API_TOKEN = '';
 
 const VIEW_TYPE = 'video-capture-view';
 const SHOT_DIR = '99 附件/视频截图';
@@ -12,7 +13,9 @@ const DEFAULTS = {
   pythonPath: 'C:\\Users\\11797\\AppData\\Local\\Programs\\Python\\Python313\\python.exe',
   cookieFile: 'E:\\Obsidian\\media-learn\\cookies.txt',
   imageWidth: 600,
-  shotFormat: 'jpg'
+  shotFormat: 'jpg',
+  baseUrl: 'http://127.0.0.1:8799',
+  token: ''
 };
 
 function tsText(t) {
@@ -27,6 +30,7 @@ function linkFor(url, t) {
   if (url.indexOf('youtu') >= 0) return url + (url.indexOf('?') >= 0 ? '&' : '?') + 't=' + Math.floor(t) + 's';
   return url + '#t=' + Math.floor(t);
 }
+function apiHeaders() { return API_TOKEN ? { 'X-VC-Token': API_TOKEN } : {}; }
 function safeName(s) { return String(s).replace(/[\\/:*?"<>|#^\[\]]/g, '_').trim().slice(0, 100); }
 function logLine(msg) { try { fs.appendFileSync(LOG_FILE, new Date().toISOString() + ' ' + msg + '\n'); } catch (e) {} }
 
@@ -51,16 +55,22 @@ class VideoPlayerView extends ItemView {
     const status = stage.createDiv({ cls: 'vc-status', text: '正在解析视频…' });
     this.video = null;
     const port = this.plugin.settings.serverPort;
-    if (!(await this.plugin.ensureServer())) { status.setText('本机视频服务没起来，请检查设置里的服务脚本与 Python 路径。'); return; }
+    const ok = Platform.isMobile ? !!(await this.plugin.health(0)) : await this.plugin.ensureServer();
+    if (!ok) {
+      status.setText(Platform.isMobile
+        ? '连不上电脑端的视频服务：请确认电脑已运行 media_server.py --host 0.0.0.0 --token xxx，手机与电脑在同一 Wi-Fi，且插件设置里的服务地址/token 正确。'
+        : '本机视频服务没起来，请检查设置里的服务脚本与 Python 路径。');
+      return;
+    }
     let j;
-    try { j = await requestUrl({ url: 'http://127.0.0.1:' + port + '/resolve?url=' + encodeURIComponent(url), method: 'GET' }).json; }
+    try { j = await requestUrl({ url: API_BASE + '/resolve?url=' + encodeURIComponent(url), headers: apiHeaders(), method: 'GET' }).json; }
     catch (e) { status.setText('解析失败：' + (e && e.message || e)); return; }
     if (!j || !j.ok) { status.setText('解析失败：' + ((j && j.error) || '未知错误')); return; }
     const s = j.session; this.sid = s.sid; this.segs = [];
     status.remove();
     const v = stage.createEl('video', { cls: 'vc-video' });
     v.controls = true; v.autoplay = true;
-    v.src = 'http://127.0.0.1:' + port + '/stream/' + s.sid;
+    v.src = API_BASE + '/stream/' + s.sid + (API_TOKEN ? ('?token=' + encodeURIComponent(API_TOKEN)) : '');
     v.onerror = () => { status.setText('视频加载失败（直链可能过期，重开播放器）'); };
     v.ontimeupdate = () => {
       clock.setText(tsText(v.currentTime) + ' / ' + tsText(s.duration));
@@ -70,7 +80,7 @@ class VideoPlayerView extends ItemView {
     this.wantPlay = false;
     if (s.audio) {
       const au = stage.createEl('audio', { cls: 'vc-audio' });
-      au.src = 'http://127.0.0.1:' + port + '/audio/' + s.sid;
+      au.src = API_BASE + '/audio/' + s.sid + (API_TOKEN ? ('?token=' + encodeURIComponent(API_TOKEN)) : '');
       au.preload = 'auto';
       v.muted = true;
       this.audio = au;
@@ -114,7 +124,7 @@ class VideoPlayerView extends ItemView {
   async loadSubs() {
     const port = this.plugin.settings.serverPort;
     try {
-      const j = await requestUrl({ url: 'http://127.0.0.1:' + port + '/subs/' + this.sid + '?langs=ai-zh,zh-CN,zh-Hans,zh,en', method: 'GET' }).json;
+      const j = await requestUrl({ url: API_BASE + '/subs/' + this.sid + '?langs=ai-zh,zh-CN,zh-Hans,zh,en', headers: apiHeaders(), method: 'GET' }).json;
       this.segs = (j && j.ok && j.segments) ? j.segments : [];
     } catch (e) { this.segs = []; logLine('loadSubs failed ' + e); }
     logLine('loadSubs segments=' + this.segs.length);
@@ -162,7 +172,9 @@ class VideoPlayerView extends ItemView {
 module.exports = class VideoCapturePlugin extends Plugin {
   async onload() {
     this.settings = Object.assign({}, DEFAULTS, await this.loadData());
-    logLine('plugin loaded; port=' + this.settings.serverPort);
+    API_BASE = (this.settings.baseUrl || ('http://127.0.0.1:' + this.settings.serverPort)).replace(/\/$/, '');
+    API_TOKEN = this.settings.token || '';
+    logLine('plugin loaded; base=' + API_BASE + ' mobile=' + Platform.isMobile);
     this.registerView(VIEW_TYPE, (leaf) => new VideoPlayerView(leaf, this));
     this.addRibbonIcon('play-circle', '打开视频播放器', () => this.openForActiveNote());
     this.addCommand({ id: 'open-player', name: '打开视频播放器（读当前笔记的 url）', callback: () => this.openForActiveNote() });
@@ -171,6 +183,12 @@ module.exports = class VideoCapturePlugin extends Plugin {
     this.addCommand({ id: 'record-ts', name: '只记时间戳', hotkeys: [{ modifiers: ['Ctrl', 'Alt'], key: 'S' }], callback: () => this.record('ts_only') });
     this.addSettingTab(new VideoCaptureSettings(this));
     this.ensureServer().then((ok) => logLine('ensureServer at load: ' + ok));
+  }
+
+  applyBase() {
+    API_BASE = (this.settings.baseUrl || ('http://127.0.0.1:' + this.settings.serverPort)).replace(/\/$/, '');
+    API_TOKEN = this.settings.token || '';
+    logLine('base changed to ' + API_BASE);
   }
 
   view() {
@@ -192,6 +210,7 @@ module.exports = class VideoCapturePlugin extends Plugin {
   }
 
   async ensureServer() {
+    if (Platform.isMobile) return false;
     const port = this.settings.serverPort;
     const h = await this.health(port);
     if (h && h.api >= 3) return true;
@@ -232,11 +251,11 @@ module.exports = class VideoCapturePlugin extends Plugin {
   }
 
   async health(port) {
-    try { const r = await requestUrl({ url: 'http://127.0.0.1:' + port + '/health', method: 'GET' }); return r.json; } catch (e) { return null; }
+    try { const r = await requestUrl({ url: API_BASE + '/health', headers: apiHeaders(), method: 'GET' }); return r.json; } catch (e) { return null; }
   }
 
   async ping(port) {
-    try { const r = await requestUrl({ url: 'http://127.0.0.1:' + port + '/health', method: 'GET' }); return r.status === 200; } catch (e) { return false; }
+    try { const r = await requestUrl({ url: API_BASE + '/health', headers: apiHeaders(), method: 'GET' }); return r.status === 200; } catch (e) { return false; }
   }
 
   async record(action) {
@@ -265,7 +284,7 @@ module.exports = class VideoCapturePlugin extends Plugin {
   async saveShot(notePath, tt, sid, t) {
     const fmt = this.settings.shotFormat || 'jpg';
     let r;
-    try { r = await requestUrl({ url: 'http://127.0.0.1:' + this.settings.serverPort + '/frame/' + sid + '?t=' + t + '&format=' + fmt, method: 'GET' }); }
+    try { r = await requestUrl({ url: API_BASE + '/frame/' + sid + '?t=' + t + '&format=' + fmt, headers: apiHeaders(), method: 'GET' }); }
     catch (e) { logLine('frame request failed: ' + e); new Notice('抓帧失败：' + (e && e.message || e)); return ''; }
     const buf = r.arrayBuffer;
     logLine('frame status=' + r.status + ' bytes=' + (buf ? buf.byteLength : 0));
@@ -322,12 +341,18 @@ class VideoCaptureSettings extends PluginSettingTab {
   constructor(plugin) { super(plugin.app, plugin); this.plugin = plugin; }
   display() {
     const c = this.containerEl; c.empty();
-    const add = (name, key, isNum) => new Setting(c).setName(name).addText((t) => t.setValue(String(this.plugin.settings[key] || '')).onChange(async (v) => { this.plugin.settings[key] = isNum ? parseInt(v) || 0 : v.trim(); await this.plugin.saveData(this.plugin.settings); }));
+    const add = (name, key, isNum) => new Setting(c).setName(name).addText((t) => t.setValue(String(this.plugin.settings[key] || '')).onChange(async (v) => {
+      this.plugin.settings[key] = isNum ? parseInt(v) || 0 : v.trim();
+      await this.plugin.saveData(this.plugin.settings);
+      if (key === 'baseUrl' || key === 'token' || key === 'serverPort') this.plugin.applyBase();
+    }));
     add('服务端口', 'serverPort', true);
     add('服务脚本路径', 'serverScript');
     add('Python 路径', 'pythonPath');
     add('cookies.txt 路径', 'cookieFile');
     add('图片显示宽度', 'imageWidth', true);
+    add('服务地址（手机端填电脑局域网地址）', 'baseUrl');
+    add('访问 token（手机端与电脑端一致）', 'token');
     new Setting(c).setName('截图格式').addDropdown((d) => d.addOption('jpg', 'jpg').addOption('png', 'png').setValue(this.plugin.settings.shotFormat).onChange(async (v) => { this.plugin.settings.shotFormat = v; await this.plugin.saveData(this.plugin.settings); }));
   }
 }

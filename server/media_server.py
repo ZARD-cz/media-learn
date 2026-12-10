@@ -22,7 +22,7 @@ import video_common as vc
 UA = vc.UA
 SESSIONS = {}
 LOCK = threading.Lock()
-CONFIG = {"cookies": "", "proxy": "", "max_height": 1080, "frame_format": "jpg"}
+CONFIG = {"cookies": "", "proxy": "", "max_height": 1080, "frame_format": "jpg", "token": ""}
 SERVER_DIR = os.path.dirname(os.path.abspath(__file__))
 
 
@@ -227,6 +227,10 @@ class Handler(BaseHTTPRequestHandler):
         q = urllib.parse.parse_qs(u.query)
         path = u.path
         try:
+            if CONFIG["token"] and path != "/health":
+                got = q.get("token", [""])[0] or self.headers.get("X-VC-Token", "")
+                if got != CONFIG["token"]:
+                    return self._json({"ok": False, "error": "token 不正确"}, 401)
             if path in ("/player", "/player/"):
                 fp = os.path.join(SERVER_DIR, "player.html")
                 with open(fp, "rb") as f:
@@ -323,11 +327,13 @@ def main():
     ap.add_argument("--cookies", default="")
     ap.add_argument("--proxy", default="")
     ap.add_argument("--max-height", type=int, default=1080)
+    ap.add_argument("--token", default="")
     ap.add_argument("--pid-file", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "media_server.pid"))
     args = ap.parse_args()
     CONFIG["cookies"] = args.cookies
     CONFIG["proxy"] = args.proxy
     CONFIG["max_height"] = args.max_height
+    CONFIG["token"] = args.token
     try:
         with open(args.pid_file, "w", encoding="utf-8") as f:
             f.write(str(os.getpid()))
@@ -335,7 +341,15 @@ def main():
         pass
     srv = ThreadingHTTPServer((args.host, args.port), Handler)
     srv.daemon_threads = True
-    log("media server on http://%s:%d (cookies=%s proxy=%s)" % (args.host, args.port, args.cookies or "-", args.proxy or "-"))
+    log("media server on http://%s:%d (cookies=%s proxy=%s token=%s)" % (args.host, args.port, args.cookies or "-", args.proxy or "-", "on" if args.token else "off"))
+    if args.host in ("0.0.0.0", "::"):
+        import socket as _socket
+        try:
+            for ip in _socket.gethostbyname_ex(_socket.gethostname())[2]:
+                if not ip.startswith("127."):
+                    log("LAN: http://%s:%d" % (ip, args.port))
+        except OSError:
+            pass
     try:
         srv.serve_forever()
     except KeyboardInterrupt:

@@ -1,9 +1,9 @@
 {
   "id": "video-capture",
   "name": "Video Capture",
-  "version": "0.13.0",
+  "version": "0.14.0",
   "minAppVersion": "1.4.0",
   "description": "Obsidian 内播放 B站/YouTube 视频，一键记录时间戳、截图并摘录附近字幕",
   "author": "ZARD-cz",
-  "isDesktopOnly": true
+  "isDesktopOnly": false
 }

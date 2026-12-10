@@ -321,8 +321,11 @@ module.exports = class VideoCapturePlugin extends Plugin {
     }
     while (insertAt > 0 && all[insertAt - 1].trim() === '') insertAt--;
     const before = all.slice(0, insertAt);
-    const after = all.slice(insertAt);
-    const out = before.concat([''], blockLines, ['']).concat(after);
+    let after = all.slice(insertAt);
+    while (after.length && after[0].trim() === '') after = after.slice(1);
+    const parts = before.concat([''], blockLines, ['']);
+    if (after.length) parts.push('');
+    const out = parts.concat(after);
     while (out.length && out[out.length - 1] === '') out.pop();
     await this.app.vault.modify(file, out.join(nl) + nl);
     logLine('insert into ' + notePath + ' at section end');

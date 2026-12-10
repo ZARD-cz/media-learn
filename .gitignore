@@ -1,0 +1,5 @@
+cookies.txt
+*.log
+*.pid
+__pycache__/
+node_modules/

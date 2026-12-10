@@ -54,7 +54,7 @@
   function fmt(s){ s=Math.max(0,Math.floor(s||0)); var h=Math.floor(s/3600),m=Math.floor(s%3600/60),x=s%60;
     var mm=(m<10?'0':'')+m, ss=(x<10?'0':'')+x; return h? (h+':'+mm+':'+ss) : (mm+':'+ss); }
   function send(action, extra){
-    var msg = {source:'video-capture', action:action, t: curT, tText: fmt(curT), url: videoUrl, note: notePath};
+    var msg = {source:'video-capture', action:action, t: curT, tText: fmt(curT), url: videoUrl, note: notePath, sid: sid};
     if (extra) for (var k in extra) msg[k]=extra[k];
     parent.postMessage(msg, '*');
   }
@@ -104,6 +104,10 @@
   document.getElementById('b-subs').onclick=function(){ send('ts_subs', {near: near(curT,5)}); };
   document.getElementById('b-ts').onclick=function(){ post('ts_only'); };
   document.getElementById('b-drawer').onclick=function(){ document.getElementById('drawer').classList.toggle('open'); };
+  window.addEventListener('message', function(ev){ var d=ev.data; if(!d||d.source!=='video-capture-host')return;
+    if (d.action==='ts_shot') send('ts_shot');
+    else if (d.action==='ts_subs') send('ts_subs', {near: near(curT,5)});
+    else if (d.action==='ts_only') send('ts_only'); });
   if (!videoUrl) { err('没有视频链接'); return; }
   api('/resolve?url='+encodeURIComponent(videoUrl)).then(function(j){ if(!j.ok) throw new Error(j.error||'解析失败'); setup(j); }).catch(err);
 })();

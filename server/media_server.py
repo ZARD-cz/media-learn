@@ -1,0 +1,300 @@
+# -*- coding: utf-8 -*-
+r"""视频播放/抓帧/字幕本地服务（只监听 127.0.0.1）。
+
+给 Obsidian 插件 video-capture 用：
+  GET  /health
+  GET  /resolve?url=...            解析链接，返回会话 id 和元数据
+  GET  /stream/<sid>               代理视频流（透传 Range，可拖动进度）
+  GET  /frame/<sid>?t=秒&format=jpg  抓该秒的一帧，直接返回图片字节
+  GET  /subs/<sid>?langs=...       抓字幕，返回纯文本（失败返回 ok:false）
+
+启动：
+  python media_server.py --port 8799
+  python media_server.py --port 8799 --cookies "E:\Obsidian\_tools\video\cookies.txt"
+  python media_server.py --port 8799 --proxy "http://127.0.0.1:7890"   # YouTube 用
+"""
+import os, re, sys, json, time, uuid, argparse, threading, urllib.parse, urllib.request, urllib.error
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import video_common as vc
+
+UA = vc.UA
+SESSIONS = {}
+LOCK = threading.Lock()
+CONFIG = {"cookies": "", "proxy": "", "max_height": 1080, "frame_format": "jpg"}
+SERVER_DIR = os.path.dirname(os.path.abspath(__file__))
+
+
+def log(*a):
+    print(time.strftime("%H:%M:%S"), *a, flush=True)
+
+
+def ytdlp_opts(**kw):
+    import yt_dlp
+    o = {"quiet": True, "no_warnings": True, "noplaylist": True, "skip_download": True,
+         "retries": 3, "socket_timeout": 25}
+    if CONFIG["cookies"] and os.path.exists(CONFIG["cookies"]):
+        o["cookiefile"] = CONFIG["cookies"]
+    if CONFIG["proxy"]:
+        o["proxy"] = CONFIG["proxy"]
+    o.update(kw)
+    return o
+
+
+def resolve(url):
+    """返回会话信息；同一链接 10 分钟内复用。"""
+    url = (url or "").strip()
+    if not url:
+        raise ValueError("缺少 url")
+    with LOCK:
+        for sid, s in SESSIONS.items():
+            if s["url"] == url and time.time() - s["ts"] < 600:
+                return sid, s
+    import yt_dlp
+    opts = ytdlp_opts()
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        info = ydl.extract_info(url, download=False)
+    if info.get("_type") == "playlist":
+        info = (info.get("entries") or [info])[0]
+    platform, can, vid, emb = vc.canonical(url)
+    fmt = vc.pick_video_stream(info, CONFIG["max_height"])
+    if not fmt and info.get("url"):
+        fmt = {"url": info["url"], "ext": "mp4"}
+    if not fmt:
+        raise RuntimeError("拿不到视频流（可能需要登录 cookies 或代理）")
+    sid = uuid.uuid4().hex[:12]
+    s = {
+        "sid": sid, "url": url, "ts": time.time(),
+        "title": info.get("title") or "", "uploader": info.get("uploader") or "",
+        "duration": int(info.get("duration") or 0), "platform": platform,
+        "canonical_url": can, "vid": vid,
+        "stream_url": fmt.get("url"), "stream_ext": fmt.get("ext") or "mp4",
+        "height": fmt.get("height") or 0,
+        "referer": "https://www.bilibili.com/" if platform == "B站" else "",
+        "subtitles": sorted((info.get("subtitles") or {}).keys()),
+        "autosubs": sorted((info.get("automatic_captions") or {}).keys()),
+    }
+    with LOCK:
+        SESSIONS[sid] = s
+    log("resolve", platform, vid or "", s["title"][:40], "height", s["height"])
+    return sid, s
+
+
+def public(s):
+    return {k: s[k] for k in ("sid", "url", "title", "uploader", "duration", "platform",
+                              "canonical_url", "vid", "stream_ext", "height", "subtitles", "autosubs")}
+
+
+def open_upstream(stream_url, referer, range_header=None):
+    req = urllib.request.Request(stream_url)
+    req.add_header("User-Agent", UA)
+    if referer:
+        req.add_header("Referer", referer)
+    if range_header:
+        req.add_header("Range", range_header)
+    return urllib.request.urlopen(req, timeout=30)
+
+
+def grab_frame_bytes(stream_url, referer, sec, fmt="jpg"):
+    """经代理抓帧更稳：先把该秒附近下成临时片段再出图，避免上游不支持 Range。"""
+    import subprocess
+    ff = vc.ffmpeg_path()
+    tmpdir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_tmp")
+    os.makedirs(tmpdir, exist_ok=True)
+    out = os.path.join(tmpdir, uuid.uuid4().hex + "." + ("png" if fmt == "png" else "jpg"))
+    headers = ["-user_agent", UA]
+    if referer:
+        headers += ["-headers", "Referer: %s\r\n" % referer]
+    q = [] if fmt == "png" else ["-q:v", "2"]
+    cmd = [ff, "-y", "-hide_banner", "-loglevel", "error"] + headers + [
+        "-ss", "%.3f" % float(sec), "-i", stream_url, "-frames:v", "1", "-pix_fmt", "rgb24"] + q + [out]
+    p = subprocess.run(cmd, capture_output=True, timeout=120)
+    if p.returncode != 0 or not os.path.exists(out) or os.path.getsize(out) < 1024:
+        try:
+            os.remove(out)
+        except OSError:
+            pass
+        raise RuntimeError("ffmpeg 抓帧失败：" + p.stderr.decode("utf-8", "replace")[-300:])
+    with open(out, "rb") as f:
+        data = f.read()
+    try:
+        os.remove(out)
+    except OSError:
+        pass
+    return data
+
+
+def fetch_subs(url, langs):
+    import yt_dlp, glob, tempfile, re as _re
+    tmp = tempfile.mkdtemp(prefix="vsub-")
+    opts = ytdlp_opts(writesubtitles=True, writeautomaticsub=True, subtitlesformat="vtt/srt/best",
+                      subtitleslangs=[x.strip() for x in langs.split(",") if x.strip()],
+                      outtmpl=os.path.join(tmp, "sub.%(ext)s"))
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        ydl.extract_info(url, download=True)
+    files = sorted(glob.glob(os.path.join(tmp, "sub.*.vtt"))) + sorted(glob.glob(os.path.join(tmp, "sub.*.srt")))
+    if not files:
+        return {"ok": False, "error": "该视频没有可用字幕（B站需要登录 cookies，YouTube 需要代理）"}
+    def parse_vtt(path):
+        raw = open(path, "r", encoding="utf-8", errors="replace").read().replace("\r\n", "\n")
+        segs = []
+        for block in raw.split("\n\n"):
+            lines = [l.strip() for l in block.split("\n") if l.strip()]
+            if not lines:
+                continue
+            idx = 0
+            if lines[0].isdigit():
+                idx = 1
+            if idx >= len(lines) or "-->" not in lines[idx]:
+                continue
+            a, b = lines[idx].split("-->")[:2]
+            start = _ts(a.strip())
+            end = _ts(b.strip().split()[0])
+            text = " ".join(lines[idx+1:])
+            text = _re.sub(r"<[^>]+>", "", text).strip()
+            if text:
+                segs.append({"start": start, "end": end, "text": text})
+        return segs
+    def _ts(x):
+        x = x.replace(",", ".")
+        parts = x.split(":")
+        try:
+            if len(parts) == 3:
+                return int(parts[0])*3600 + int(parts[1])*60 + float(parts[2])
+            return int(parts[0])*60 + float(parts[1])
+        except ValueError:
+            return 0.0
+    return {"ok": True, "lang": os.path.basename(files[0]).split(".")[1], "segments": parse_vtt(files[0])}
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, fmt, *args):
+        pass
+
+    def _json(self, obj, code=200):
+        body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _bytes(self, data, ctype, code=200, extra=None):
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
+        for k, v in (extra or {}).items():
+            self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_GET(self):
+        u = urllib.parse.urlparse(self.path)
+        q = urllib.parse.parse_qs(u.query)
+        path = u.path
+        try:
+            if path in ("/player", "/player/"):
+                fp = os.path.join(SERVER_DIR, "player.html")
+                with open(fp, "rb") as f:
+                    data = f.read()
+                return self._bytes(data, "text/html; charset=utf-8")
+            if path == "/health":
+                return self._json({"ok": True, "version": 1, "sessions": len(SESSIONS)})
+            if path == "/resolve":
+                sid, s = resolve(q.get("url", [""])[0])
+                return self._json({"ok": True, "session": public(s), "stream": "/stream/" + sid})
+            if path.startswith("/stream/"):
+                return self.stream(path[len("/stream/"):])
+            if path.startswith("/frame/"):
+                sid = path[len("/frame/"):]
+                s = SESSIONS.get(sid)
+                if not s:
+                    return self._json({"ok": False, "error": "会话过期，请重新打开"}, 404)
+                sec = float(q.get("t", ["0"])[0])
+                fmt = "png" if q.get("format", [CONFIG["frame_format"]])[0] == "png" else "jpg"
+                data = grab_frame_bytes(s["stream_url"], s["referer"], sec, fmt)
+                return self._bytes(data, "image/png" if fmt == "png" else "image/jpeg")
+            if path.startswith("/subs/"):
+                sid = path[len("/subs/"):]
+                s = SESSIONS.get(sid)
+                if not s:
+                    return self._json({"ok": False, "error": "会话过期"}, 404)
+                return self._json(fetch_subs(s["url"], q.get("langs", ["ai-zh,zh-CN,zh-Hans,zh,en"])[0]))
+            return self._json({"ok": False, "error": "not found"}, 404)
+        except urllib.error.HTTPError as e:
+            return self._json({"ok": False, "error": "上游 %s %s" % (e.code, e.reason)}, 502)
+        except Exception as e:
+            log("ERR", path, repr(e)[:200])
+            return self._json({"ok": False, "error": str(e)[:300]}, 500)
+
+    def stream(self, sid):
+        s = SESSIONS.get(sid)
+        if not s:
+            return self._json({"ok": False, "error": "会话过期，请重新打开"}, 404)
+        rng = self.headers.get("Range")
+        try:
+            up = open_upstream(s["stream_url"], s["referer"], rng)
+        except urllib.error.HTTPError as e:
+            if e.code == 403:
+                # 直链过期，重新解析一次
+                try:
+                    resolve(s["url"])
+                except Exception:
+                    pass
+                return self._json({"ok": False, "error": "视频直链过期，请重新打开该笔记"}, 502)
+            raise
+        code = up.getcode()
+        self.send_response(code)
+        ctype = up.headers.get("Content-Type") or ""
+        if not ctype or "video" not in ctype:
+            ex = (s["stream_ext"] or "mp4").lower()
+            ctype = {"mp4": "video/mp4", "webm": "video/webm", "mkv": "video/x-matroska"}.get(ex, "video/mp4")
+        self.send_header("Content-Type", ctype)
+        for h in ("Content-Length", "Content-Range", "Accept-Ranges", "ETag", "Last-Modified"):
+            v = up.headers.get(h)
+            if v:
+                self.send_header(h, v)
+        self.end_headers()
+        try:
+            while True:
+                chunk = up.read(256 * 1024)
+                if not chunk:
+                    break
+                self.wfile.write(chunk)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        finally:
+            up.close()
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--port", type=int, default=8799)
+    ap.add_argument("--host", default="127.0.0.1")
+    ap.add_argument("--cookies", default="")
+    ap.add_argument("--proxy", default="")
+    ap.add_argument("--max-height", type=int, default=1080)
+    ap.add_argument("--pid-file", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "media_server.pid"))
+    args = ap.parse_args()
+    CONFIG["cookies"] = args.cookies
+    CONFIG["proxy"] = args.proxy
+    CONFIG["max_height"] = args.max_height
+    try:
+        with open(args.pid_file, "w", encoding="utf-8") as f:
+            f.write(str(os.getpid()))
+    except OSError:
+        pass
+    srv = ThreadingHTTPServer((args.host, args.port), Handler)
+    srv.daemon_threads = True
+    log("media server on http://%s:%d (cookies=%s proxy=%s)" % (args.host, args.port, args.cookies or "-", args.proxy or "-"))
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    main()

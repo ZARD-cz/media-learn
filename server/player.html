@@ -1,0 +1,112 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>视频播放器</title>
+<style>
+  html,body{margin:0;padding:0;background:#111;color:#eee;font:13px/1.5 system-ui,"Microsoft YaHei",sans-serif;height:100%;overflow:hidden}
+  #app{display:flex;flex-direction:column;height:100%}
+  #bar{display:flex;align-items:center;gap:8px;padding:6px 10px;background:#1b1b1b;border-bottom:1px solid #333;flex-wrap:wrap}
+  #url{color:#8ab;font-size:12px;max-width:45%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  #clock{margin-left:auto;font-variant-numeric:tabular-nums;color:#ccc}
+  button{background:#2c2c2c;color:#eee;border:1px solid #444;border-radius:6px;padding:5px 10px;cursor:pointer;font-size:13px}
+  button:hover{background:#3a3a3a}
+  button.primary{background:#2f6fed;border-color:#2f6fed}
+  #stage{flex:1;display:flex;align-items:center;justify-content:center;background:#000;min-height:0;position:relative}
+  video{max-width:100%;max-height:100%;width:100%;height:100%;object-fit:contain;background:#000}
+  #drawer{height:0;overflow:hidden;background:#151515;border-top:1px solid #333;transition:height .15s}
+  #drawer.open{height:38%}
+  #drawer .head{display:flex;gap:8px;align-items:center;padding:6px 10px;border-bottom:1px solid #2a2a2a;color:#aaa}
+  #lines{overflow:auto;height:calc(100% - 34px)}
+  .line{display:flex;gap:8px;padding:4px 10px;border-bottom:1px solid #222;cursor:default}
+  .line:hover{background:#1d1d1d}
+  .line .t{color:#6cf;min-width:52px;cursor:pointer;font-variant-numeric:tabular-nums}
+  .line .x{flex:1;color:#ddd}
+  .line .c{visibility:hidden}
+  .line:hover .c{visibility:visible}
+  #msg{padding:14px;color:#f88;white-space:pre-wrap}
+  #tip{padding:8px 10px;color:#888;font-size:12px}
+</style>
+</head>
+<body>
+<div id="app">
+  <div id="bar">
+    <button id="b-shot" class="primary" title="插入时间戳 + 当前帧截图">📌 时间戳+截图</button>
+    <button id="b-subs" title="插入时间戳 + 前后5秒字幕">📝 时间戳+字幕</button>
+    <button id="b-ts" title="只插入时间戳">⏱ 仅时间戳</button>
+    <button id="b-drawer" title="显示/隐藏字幕">🔤 字幕</button>
+    <span id="url"></span>
+    <span id="clock">--:--</span>
+  </div>
+  <div id="stage"><div id="msg">正在解析视频…</div></div>
+  <div id="drawer">
+    <div class="head"><span>字幕</span><span id="subs-info"></span></div>
+    <div id="lines"></div>
+  </div>
+</div>
+<script>
+(function(){
+  var qs = new URLSearchParams(location.search);
+  var videoUrl = qs.get('url') || '';
+  var notePath = qs.get('note') || '';
+  var sid = '', segs = [], video = null, curT = 0;
+  document.getElementById('url').textContent = videoUrl;
+  function fmt(s){ s=Math.max(0,Math.floor(s||0)); var h=Math.floor(s/3600),m=Math.floor(s%3600/60),x=s%60;
+    var mm=(m<10?'0':'')+m, ss=(x<10?'0':'')+x; return h? (h+':'+mm+':'+ss) : (mm+':'+ss); }
+  function send(action, extra){
+    var msg = {source:'video-capture', action:action, t: curT, tText: fmt(curT), url: videoUrl, note: notePath};
+    if (extra) for (var k in extra) msg[k]=extra[k];
+    parent.postMessage(msg, '*');
+  }
+  function post(action){ send(action); }
+  function api(path){
+    return fetch('http://127.0.0.1:8799'+path).then(function(r){ if(!r.ok) throw new Error('HTTP '+r.status); return r.json(); });
+  }
+  function err(e){ document.getElementById('stage').innerHTML='<div id="msg">'+String(e&&e.message||e)+'</div>'; }
+  function near(t, win){
+    var out=[];
+    for (var i=0;i<segs.length;i++){ if (segs[i].end >= t-win && segs[i].start <= t+win) out.push(segs[i]); }
+    return out;
+  }
+  function renderLines(){
+    var box=document.getElementById('lines'); box.innerHTML='';
+    for (var i=0;i<segs.length;i++){
+      (function(sg){
+        var d=document.createElement('div'); d.className='line';
+        var t=document.createElement('span'); t.className='t'; t.textContent=fmt(sg.start);
+        t.onclick=function(){ if(video){ video.currentTime=sg.start; video.play(); } };
+        var x=document.createElement('span'); x.className='x'; x.textContent=sg.text;
+        var c=document.createElement('button'); c.className='c'; c.textContent='摘录';
+        c.onclick=function(){ send('clip', {seg:{start:sg.start, end:sg.end, text:sg.text}}); };
+        d.appendChild(t); d.appendChild(x); d.appendChild(c); box.appendChild(d);
+      })(segs[i]);
+    }
+    document.getElementById('subs-info').textContent = segs.length ? ('共 '+segs.length+' 条') : '无字幕';
+  }
+  function loadSubs(){
+    if (!sid) return;
+    api('/subs/'+sid+'?langs=ai-zh,zh-CN,zh-Hans,zh,en').then(function(j){
+      if (j && j.ok && j.segments) { segs=j.segments; } else { segs=[]; }
+      renderLines();
+    }).catch(function(){ segs=[]; renderLines(); });
+  }
+  function setup(j){
+    sid=j.session.sid;
+    document.getElementById('url').textContent = j.session.title || videoUrl;
+    var stage=document.getElementById('stage'); stage.innerHTML='';
+    video=document.createElement('video'); video.controls=true; video.autoplay=true; video.src='http://127.0.0.1:8799/stream/'+sid;
+    video.onerror=function(){ err('视频加载失败：可能直链过期或需要 cookies'); };
+    video.ontimeupdate=function(){ curT=video.currentTime; document.getElementById('clock').textContent=fmt(curT)+' / '+fmt(j.session.duration); };
+    stage.appendChild(video);
+    loadSubs();
+  }
+  document.getElementById('b-shot').onclick=function(){ post('ts_shot'); };
+  document.getElementById('b-subs').onclick=function(){ send('ts_subs', {near: near(curT,5)}); };
+  document.getElementById('b-ts').onclick=function(){ post('ts_only'); };
+  document.getElementById('b-drawer').onclick=function(){ document.getElementById('drawer').classList.toggle('open'); };
+  if (!videoUrl) { err('没有视频链接'); return; }
+  api('/resolve?url='+encodeURIComponent(videoUrl)).then(function(j){ if(!j.ok) throw new Error(j.error||'解析失败'); setup(j); }).catch(err);
+})();
+</script>
+</body>
+</html>

@@ -303,18 +303,29 @@ module.exports = class VideoCapturePlugin extends Plugin {
     if (!notePath) { new Notice('不知道写哪篇笔记'); return; }
     const file = this.app.vault.getAbstractFileByPath(notePath);
     if (!file) { new Notice('找不到笔记：' + notePath); return; }
-    let text = await this.app.vault.read(file);
-    const block = lines.join('\n');
+    const text = await this.app.vault.read(file);
+    const blockLines = lines.map((l) => String(l).replace(/\s+$/, ''));
+    const nl = text.indexOf('\r\n') >= 0 ? '\r\n' : '\n';
+    const all = text.split(/\r?\n/);
     const marker = '## 时间戳笔记';
-    const idx = text.indexOf(marker);
-    if (idx >= 0) {
-      const next = text.indexOf('\n## ', idx + marker.length);
-      const at = next >= 0 ? next : text.length;
-      text = text.slice(0, at).replace(/\s+$/, '') + '\n\n' + block + '\n' + (text.slice(at) ? text.slice(at).replace(/^\n+/, '\n') : '');
+    const markerIdx = all.findIndex((l) => l.trim() === marker);
+    let insertAt;
+    if (markerIdx >= 0) {
+      let i = markerIdx + 1;
+      while (i < all.length && !/^#{1,6}\s/.test(all[i])) i++;
+      insertAt = i;
     } else {
-      text = text.replace(/\s+$/, '') + '\n\n' + marker + '\n\n' + block + '\n';
+      // 没有该小节：在文件末尾追加一个
+      all.push('', marker, '');
+      insertAt = all.length;
     }
-    await this.app.vault.modify(file, text);
+    while (insertAt > 0 && all[insertAt - 1].trim() === '') insertAt--;
+    const before = all.slice(0, insertAt);
+    const after = all.slice(insertAt);
+    const out = before.concat([''], blockLines, ['']).concat(after);
+    while (out.length && out[out.length - 1] === '') out.pop();
+    await this.app.vault.modify(file, out.join(nl) + nl);
+    logLine('insert into ' + notePath + ' at section end');
   }
 };
 

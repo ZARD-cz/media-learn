@@ -292,7 +292,9 @@ class Handler(BaseHTTPRequestHandler):
         code = up.getcode()
         self.send_response(code)
         ctype = up.headers.get("Content-Type") or ""
-        if not ctype or "video" not in ctype:
+        if audio:
+            ctype = "audio/mp4"
+        elif not ctype or "video" not in ctype:
             ex = (s["stream_ext"] or "mp4").lower()
             ctype = {"mp4": "video/mp4", "webm": "video/webm", "mkv": "video/x-matroska"}.get(ex, "video/mp4")
         self.send_header("Content-Type", ctype)

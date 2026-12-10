@@ -67,16 +67,34 @@ class VideoPlayerView extends ItemView {
       if (this.audio && Math.abs(this.audio.currentTime - v.currentTime) > 0.4) this.audio.currentTime = v.currentTime;
       this.syncSubs();
     };
+    this.wantPlay = false;
     if (s.audio) {
       const au = stage.createEl('audio', { cls: 'vc-audio' });
       au.src = 'http://127.0.0.1:' + port + '/audio/' + s.sid;
       au.preload = 'auto';
       v.muted = true;
-      v.onplay = () => { au.currentTime = v.currentTime; const p = au.play(); if (p && p.catch) p.catch(() => {}); };
-      v.onpause = () => au.pause();
-      v.onseeked = () => { au.currentTime = v.currentTime; };
       this.audio = au;
+      v.onseeked = () => { au.currentTime = v.currentTime; };
     }
+    const resume = () => {
+      if (!this.wantPlay) return;
+      if (this.video && this.video.paused) { const r = this.video.play(); if (r && r.catch) r.catch(() => {}); }
+      if (this.audio && this.audio.paused) { const q = this.audio.play(); if (q && q.catch) q.catch(() => {}); }
+    };
+    v.onplay = () => {
+      this.wantPlay = true;
+      if (this.audio) { this.audio.currentTime = v.currentTime; const r = this.audio.play(); if (r && r.catch) r.catch(() => {}); }
+    };
+    v.onpause = () => {
+      if (this.wantPlay && (document.visibilityState === 'hidden' || !document.hasFocus())) { setTimeout(resume, 150); return; }
+      this.wantPlay = false;
+      if (this.audio) this.audio.pause();
+    };
+    this.registerDomEvent(document, 'visibilitychange', () => { if (document.visibilityState === 'hidden') setTimeout(resume, 200); else resume(); });
+    this.registerDomEvent(window, 'blur', () => setTimeout(resume, 200));
+    if (this._watch) clearInterval(this._watch);
+    this._watch = setInterval(resume, 1000);
+    this.register(() => { if (this._watch) clearInterval(this._watch); });
     this.video = v;
     const drawer = c.createDiv({ cls: 'vc-drawer' });
     const lines = drawer.createDiv({ cls: 'vc-lines' });

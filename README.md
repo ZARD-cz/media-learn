@@ -23,3 +23,7 @@ python -X utf8 server/media_server.py --port 8799 --cookies cookies.txt
 
 - v0.1 服务端：/resolve /stream（Range 代理）/frame（按秒抓帧）/subs（字幕分段）/player 播放页；实测 B站 1920×822 抓帧与拖动均正常
 - 下一步：插件本体（独立播放器标签页、三按钮写回笔记、字幕抽屉摘录、视频缓存询问）
+
+## 安卓独立运行（Termux）
+
+见 [docs/termux-android.md](docs/termux-android.md)：在手机上跑本机服务，插件连 127.0.0.1:8799。

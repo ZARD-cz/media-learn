@@ -62,7 +62,20 @@ class VideoPlayerView extends ItemView {
     v.controls = true; v.autoplay = true;
     v.src = 'http://127.0.0.1:' + port + '/stream/' + s.sid;
     v.onerror = () => { status.setText('视频加载失败（直链可能过期，重开播放器）'); };
-    v.ontimeupdate = () => { clock.setText(tsText(v.currentTime) + ' / ' + tsText(s.duration)); };
+    v.ontimeupdate = () => {
+      clock.setText(tsText(v.currentTime) + ' / ' + tsText(s.duration));
+      if (this.audio && Math.abs(this.audio.currentTime - v.currentTime) > 0.4) this.audio.currentTime = v.currentTime;
+    };
+    if (s.audio) {
+      const au = stage.createEl('audio', { cls: 'vc-audio' });
+      au.src = 'http://127.0.0.1:' + port + '/audio/' + s.sid;
+      au.preload = 'auto';
+      v.muted = true;
+      v.onplay = () => { au.currentTime = v.currentTime; const p = au.play(); if (p && p.catch) p.catch(() => {}); };
+      v.onpause = () => au.pause();
+      v.onseeked = () => { au.currentTime = v.currentTime; };
+      this.audio = au;
+    }
     this.video = v;
     const drawer = c.createDiv({ cls: 'vc-drawer closed' });
     const lines = drawer.createDiv({ cls: 'vc-lines' });
@@ -83,7 +96,8 @@ class VideoPlayerView extends ItemView {
     try {
       const j = await requestUrl({ url: 'http://127.0.0.1:' + port + '/subs/' + this.sid + '?langs=ai-zh,zh-CN,zh-Hans,zh,en', method: 'GET' }).json;
       this.segs = (j && j.ok && j.segments) ? j.segments : [];
-    } catch (e) { this.segs = []; }
+    } catch (e) { this.segs = []; logLine('loadSubs failed ' + e); }
+    logLine('loadSubs segments=' + this.segs.length);
     this.lines.empty();
     if (!this.segs.length) { this.lines.createDiv({ cls: 'vc-status', text: '没有字幕（B站需要 cookies，YouTube 需要代理）' }); return; }
     for (const sg of this.segs) {
@@ -136,7 +150,9 @@ module.exports = class VideoCapturePlugin extends Plugin {
 
   async ensureServer() {
     const port = this.settings.serverPort;
-    if (await this.ping(port)) return true;
+    const h = await this.health(port);
+    if (h && h.api >= 2) return true;
+    if (h) { logLine('old server api=' + h.api + ', restarting'); await this.killOld(); }
     const script = this.settings.serverScript;
     if (!script || !fs.existsSync(script)) { logLine('server script missing'); return false; }
     const dir = path.dirname(this.settings.pythonPath);
@@ -147,8 +163,26 @@ module.exports = class VideoCapturePlugin extends Plugin {
       spawn(pyw, args, { detached: true, stdio: 'ignore', windowsHide: true, cwd: path.dirname(script) }).unref();
       logLine('spawned server');
     } catch (e) { logLine('spawn error ' + e); return false; }
-    for (let i = 0; i < 16; i++) { await new Promise((r) => setTimeout(r, 500)); if (await this.ping(port)) return true; }
+    for (let i = 0; i < 16; i++) {
+      await new Promise((r) => setTimeout(r, 500));
+      const hh = await this.health(port);
+      if (hh && hh.api >= 2) return true;
+    }
     return false;
+  }
+
+  async killOld() {
+    try {
+      const pidFile = path.join(path.dirname(this.settings.serverScript), 'media_server.pid');
+      if (fs.existsSync(pidFile)) {
+        const pid = fs.readFileSync(pidFile, 'utf8').trim();
+        if (pid) { spawn('taskkill', ['/PID', pid, '/F'], { stdio: 'ignore', windowsHide: true }); logLine('taskkill ' + pid); await new Promise((r) => setTimeout(r, 1200)); }
+      }
+    } catch (e) { logLine('killOld error ' + e); }
+  }
+
+  async health(port) {
+    try { const r = await requestUrl({ url: 'http://127.0.0.1:' + port + '/health', method: 'GET' }); return r.json; } catch (e) { return null; }
   }
 
   async ping(port) {
@@ -180,9 +214,12 @@ module.exports = class VideoCapturePlugin extends Plugin {
 
   async saveShot(notePath, tt, sid, t) {
     const fmt = this.settings.shotFormat || 'jpg';
-    const r = await requestUrl({ url: 'http://127.0.0.1:' + this.settings.serverPort + '/frame/' + sid + '?t=' + t + '&format=' + fmt, method: 'GET' });
+    let r;
+    try { r = await requestUrl({ url: 'http://127.0.0.1:' + this.settings.serverPort + '/frame/' + sid + '?t=' + t + '&format=' + fmt, method: 'GET' }); }
+    catch (e) { logLine('frame request failed: ' + e); new Notice('抓帧失败：' + (e && e.message || e)); return ''; }
     const buf = r.arrayBuffer;
-    if (!buf || buf.byteLength < 1024) { new Notice('抓帧失败'); return ''; }
+    logLine('frame status=' + r.status + ' bytes=' + (buf ? buf.byteLength : 0));
+    if (!buf || buf.byteLength < 1024) { new Notice('抓帧失败：返回数据过小'); return ''; }
     const base = safeName(String(notePath).split('/').pop().replace(/\.md$/, ''));
     const name = safeName(base + ' ' + tt.replace(/:/g, '-')) + '.' + fmt;
     if (!this.app.vault.getAbstractFileByPath(SHOT_DIR)) { try { await this.app.vault.createFolder(SHOT_DIR); } catch (e) {} }

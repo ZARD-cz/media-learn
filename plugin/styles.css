@@ -12,3 +12,4 @@
 .vc-x{flex:1;color:var(--text-normal)}
 .vc-clip{visibility:hidden}
 .vc-line:hover .vc-clip{visibility:visible}
+.vc-audio{display:none}

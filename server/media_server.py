@@ -82,6 +82,7 @@ def resolve(url):
         "stream_url": fmt.get("url"), "stream_ext": fmt.get("ext") or "mp4",
         "height": fmt.get("height") or 0,
         "referer": "https://www.bilibili.com/" if platform == "B站" else "",
+        "audio_url": (pick_audio_stream(info) or {}).get("url") or "",
         "subtitles": sorted((info.get("subtitles") or {}).keys()),
         "autosubs": sorted((info.get("automatic_captions") or {}).keys()),
     }
@@ -91,9 +92,28 @@ def resolve(url):
     return sid, s
 
 
+def pick_audio_stream(info):
+    formats = info.get("formats") or []
+    best, score = None, None
+    for f in formats:
+        u = f.get("url")
+        if not u or f.get("acodec") in (None, "none"):
+            continue
+        if f.get("vcodec") not in (None, "none"):
+            continue
+        if not str(f.get("protocol") or "").startswith(("http", "m3u8")):
+            continue
+        sc = (f.get("tbr") or 0, f.get("filesize") or 0)
+        if score is None or sc > score:
+            best, score = f, sc
+    return best
+
+
 def public(s):
-    return {k: s[k] for k in ("sid", "url", "title", "uploader", "duration", "platform",
+    out = {k: s[k] for k in ("sid", "url", "title", "uploader", "duration", "platform",
                               "canonical_url", "vid", "stream_ext", "height", "subtitles", "autosubs")}
+    out["audio"] = bool(s.get("audio_url"))
+    return out
 
 
 def open_upstream(stream_url, referer, range_header=None):
@@ -212,7 +232,7 @@ class Handler(BaseHTTPRequestHandler):
                     data = f.read()
                 return self._bytes(data, "text/html; charset=utf-8")
             if path == "/health":
-                return self._json({"ok": True, "version": 1, "sessions": len(SESSIONS)})
+                return self._json({"ok": True, "api": 2, "version": 1, "sessions": len(SESSIONS)})
             if path == "/resolve":
                 try:
                     sid, s = resolve(q.get("url", [""])[0])
@@ -222,6 +242,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({"ok": True, "session": public(s), "stream": "/stream/" + sid})
             if path.startswith("/stream/"):
                 return self.stream(path[len("/stream/"):])
+            if path.startswith("/audio/"):
+                return self.stream(path[len("/audio/"):], audio=True)
             if path.startswith("/frame/"):
                 sid = path[len("/frame/"):]
                 s = SESSIONS.get(sid)
@@ -229,7 +251,11 @@ class Handler(BaseHTTPRequestHandler):
                     return self._json({"ok": False, "error": "会话过期，请重新打开"}, 404)
                 sec = float(q.get("t", ["0"])[0])
                 fmt = "png" if q.get("format", [CONFIG["frame_format"]])[0] == "png" else "jpg"
-                data = grab_frame_bytes(s["stream_url"], s["referer"], sec, fmt)
+                try:
+                    data = grab_frame_bytes(s["stream_url"], s["referer"], sec, fmt)
+                except Exception as e:
+                    log("frame failed sid=%s t=%s fmt=%s err=%s" % (sid, sec, fmt, repr(e)[:200]))
+                    return self._json({"ok": False, "error": str(e)[:300]}, 500)
                 return self._bytes(data, "image/png" if fmt == "png" else "image/jpeg")
             if path.startswith("/subs/"):
                 sid = path[len("/subs/"):]
@@ -244,13 +270,16 @@ class Handler(BaseHTTPRequestHandler):
             log("ERR", path, repr(e)[:200])
             return self._json({"ok": False, "error": str(e)[:300]}, 500)
 
-    def stream(self, sid):
+    def stream(self, sid, audio=False):
         s = SESSIONS.get(sid)
         if not s:
             return self._json({"ok": False, "error": "会话过期，请重新打开"}, 404)
+        src_url = s.get("audio_url") if audio else s["stream_url"]
+        if not src_url:
+            return self._json({"ok": False, "error": "没有音频轨"}, 404)
         rng = self.headers.get("Range")
         try:
-            up = open_upstream(s["stream_url"], s["referer"], rng)
+            up = open_upstream(src_url, s["referer"], rng)
         except urllib.error.HTTPError as e:
             if e.code == 403:
                 # 直链过期，重新解析一次

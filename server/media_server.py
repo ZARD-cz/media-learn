@@ -339,8 +339,15 @@ def main():
             f.write(str(os.getpid()))
     except OSError:
         pass
-    srv = ThreadingHTTPServer((args.host, args.port), Handler)
-    srv.daemon_threads = True
+    class MediaServer(ThreadingHTTPServer):
+        allow_reuse_address = False
+        daemon_threads = True
+
+    try:
+        srv = MediaServer((args.host, args.port), Handler)
+    except OSError as e:
+        log("bind failed: %s" % e)
+        raise SystemExit(2)
     log("media server on http://%s:%d (cookies=%s proxy=%s token=%s)" % (args.host, args.port, args.cookies or "-", args.proxy or "-", "on" if args.token else "off"))
     if args.host in ("0.0.0.0", "::"):
         import socket as _socket

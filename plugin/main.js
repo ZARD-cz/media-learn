@@ -312,7 +312,7 @@ module.exports = class VideoCapturePlugin extends Plugin {
     let insertAt;
     if (markerIdx >= 0) {
       let i = markerIdx + 1;
-      while (i < all.length && !/^#{1,6}\s/.test(all[i])) i++;
+      while (i < all.length && !/^#{1,2}\s/.test(all[i])) i++;
       insertAt = i;
     } else {
       // 没有该小节：在文件末尾追加一个

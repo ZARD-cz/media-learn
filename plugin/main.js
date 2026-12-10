@@ -323,7 +323,7 @@ module.exports = class VideoCapturePlugin extends Plugin {
     const before = all.slice(0, insertAt);
     let after = all.slice(insertAt);
     while (after.length && after[0].trim() === '') after = after.slice(1);
-    const parts = before.concat([''], blockLines, ['']);
+    const parts = before.concat([''], blockLines);
     if (after.length) parts.push('');
     const out = parts.concat(after);
     while (out.length && out[out.length - 1] === '') out.pop();

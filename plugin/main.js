@@ -1,4 +1,4 @@
-const { Plugin, ItemView, Notice, PluginSettingTab, Setting, requestUrl } = require('obsidian');
+const { Plugin, ItemView, Notice, PluginSettingTab, Setting, requestUrl, Modal } = require('obsidian');
 const { spawn } = require('child_process');
 const fs = require('fs');
 const path = require('path');
@@ -6,7 +6,6 @@ const path = require('path');
 const VIEW_TYPE = 'video-capture-view';
 const SHOT_DIR = '99 附件/视频截图';
 const LOG_FILE = 'E:\\Obsidian\\media-learn\\video-capture.log';
-
 const DEFAULTS = {
   serverPort: 8799,
   serverScript: 'E:\\Obsidian\\media-learn\\server\\media_server.py',
@@ -29,13 +28,10 @@ function linkFor(url, t) {
   return url + '#t=' + Math.floor(t);
 }
 function safeName(s) { return String(s).replace(/[\\/:*?"<>|#^\[\]]/g, '_').trim().slice(0, 100); }
+function logLine(msg) { try { fs.appendFileSync(LOG_FILE, new Date().toISOString() + ' ' + msg + '\n'); } catch (e) {} }
 
-function logLine(msg) {
-  try { fs.appendFileSync(LOG_FILE, new Date().toISOString() + ' ' + msg + '\n'); } catch (e) {}
-}
-
-class PlayerView extends ItemView {
-  constructor(leaf, plugin) { super(leaf); this.plugin = plugin; this.notePath = ''; this.videoUrl = ''; this.frame = null; }
+class VideoPlayerView extends ItemView {
+  constructor(leaf, plugin) { super(leaf); this.plugin = plugin; this.notePath = ''; this.videoUrl = ''; this.sid = ''; this.segs = []; this.video = null; }
   getViewType() { return VIEW_TYPE; }
   getDisplayText() { return '视频播放器'; }
   getIcon() { return 'play-circle'; }
@@ -44,66 +40,84 @@ class PlayerView extends ItemView {
 
   async load(url, notePath) {
     this.videoUrl = url; this.notePath = notePath || '';
-    this.contentEl.empty();
-    this.contentEl.addClass('video-capture-container');
-    const status = this.contentEl.createDiv({ cls: 'video-capture-status' });
+    const c = this.contentEl; c.empty(); c.addClass('video-capture-container');
+    const bar = c.createDiv({ cls: 'vc-bar' });
+    const bShot = bar.createEl('button', { text: '📌 时间戳+截图', cls: 'mod-cta' });
+    const bSubs = bar.createEl('button', { text: '📝 时间戳+字幕' });
+    const bOnly = bar.createEl('button', { text: '⏱ 仅时间戳' });
+    const bDraw = bar.createEl('button', { text: '🔤 字幕' });
+    const clock = bar.createEl('span', { cls: 'vc-clock', text: '--:--' });
+    const stage = c.createDiv({ cls: 'vc-stage' });
+    const status = stage.createDiv({ cls: 'vc-status', text: '正在解析视频…' });
+    this.video = null;
     const port = this.plugin.settings.serverPort;
-    const ok = await this.plugin.ensureServer();
-    if (!ok) {
-      status.setText('本机视频服务没起来：请检查 ' + this.plugin.settings.serverScript + ' 与 Python 路径（设置页可改）。');
-      return;
-    }
-    status.setText('正在打开：' + url);
-    const src = 'http://127.0.0.1:' + port + '/player?url=' + encodeURIComponent(url) + '&note=' + encodeURIComponent(this.notePath);
-    logLine('opening player url=' + url + ' note=' + this.notePath);
-    let frame = null;
+    if (!(await this.plugin.ensureServer())) { status.setText('本机视频服务没起来，请检查设置里的服务脚本与 Python 路径。'); return; }
+    let j;
+    try { j = await requestUrl({ url: 'http://127.0.0.1:' + port + '/resolve?url=' + encodeURIComponent(url), method: 'GET' }).json; }
+    catch (e) { status.setText('解析失败：' + (e && e.message || e)); return; }
+    if (!j || !j.ok) { status.setText('解析失败：' + ((j && j.error) || '未知错误')); return; }
+    const s = j.session; this.sid = s.sid; this.segs = [];
+    status.remove();
+    const v = stage.createEl('video', { cls: 'vc-video' });
+    v.controls = true; v.autoplay = true;
+    v.src = 'http://127.0.0.1:' + port + '/stream/' + s.sid;
+    v.onerror = () => { status.setText('视频加载失败（直链可能过期，重开播放器）'); };
+    v.ontimeupdate = () => { clock.setText(tsText(v.currentTime) + ' / ' + tsText(s.duration)); };
+    this.video = v;
+    const drawer = c.createDiv({ cls: 'vc-drawer closed' });
+    const lines = drawer.createDiv({ cls: 'vc-lines' });
+    this.drawer = drawer; this.lines = lines;
+    const toggleDrawer = async () => {
+      drawer.classList.toggle('closed');
+      if (!drawer.classList.contains('closed') && this.segs.length === 0) await this.loadSubs();
+    };
+    bDraw.onclick = toggleDrawer;
+    bShot.onclick = () => this.plugin.record(this, 'ts_shot');
+    bSubs.onclick = () => this.plugin.record(this, 'ts_subs');
+    bOnly.onclick = () => this.plugin.record(this, 'ts_only');
+    logLine('player ready sid=' + s.sid + ' url=' + url + ' note=' + this.notePath);
+  }
+
+  async loadSubs() {
+    const port = this.plugin.settings.serverPort;
     try {
-      frame = this.contentEl.createEl('webview', { cls: 'video-capture-frame' });
-      frame.setAttribute('src', src);
-      frame.setAttribute('allowpopups', 'true');
-    } catch (e) { logLine('webview failed: ' + e); frame = null; }
-    if (!frame) {
-      frame = this.contentEl.createEl('iframe', { cls: 'video-capture-frame' });
-      frame.setAttribute('src', src);
+      const j = await requestUrl({ url: 'http://127.0.0.1:' + port + '/subs/' + this.sid + '?langs=ai-zh,zh-CN,zh-Hans,zh,en', method: 'GET' }).json;
+      this.segs = (j && j.ok && j.segments) ? j.segments : [];
+    } catch (e) { this.segs = []; }
+    this.lines.empty();
+    if (!this.segs.length) { this.lines.createDiv({ cls: 'vc-status', text: '没有字幕（B站需要 cookies，YouTube 需要代理）' }); return; }
+    for (const sg of this.segs) {
+      const row = this.lines.createDiv({ cls: 'vc-line' });
+      const t = row.createEl('span', { cls: 'vc-t', text: tsText(sg.start) });
+      t.onclick = () => { if (this.video) { this.video.currentTime = sg.start; this.video.play(); } };
+      row.createEl('span', { cls: 'vc-x', text: sg.text });
+      const clip = row.createEl('button', { cls: 'vc-clip', text: '摘录' });
+      clip.onclick = () => this.plugin.insertClip(this, sg);
     }
-    this.frame = frame;
-    status.setText('');
-    setTimeout(() => { status.setText(''); }, 1500);
-    try { frame.addEventListener('did-fail-load', (e) => status.setText('加载失败：' + (e.errorDescription || '') + '（可在浏览器打开：' + src + '）')); } catch (e) {}
+  }
+
+  near(win) {
+    const t = this.video ? this.video.currentTime : 0;
+    return this.segs.filter((s) => s.end >= t - win && s.start <= t + win);
   }
 }
 
 module.exports = class VideoCapturePlugin extends Plugin {
   async onload() {
     this.settings = Object.assign({}, DEFAULTS, await this.loadData());
-    logLine('plugin loaded; settings port=' + this.settings.serverPort);
-    this.registerView(VIEW_TYPE, (leaf) => new PlayerView(leaf, this));
+    logLine('plugin loaded; port=' + this.settings.serverPort);
+    this.registerView(VIEW_TYPE, (leaf) => new VideoPlayerView(leaf, this));
     this.addRibbonIcon('play-circle', '打开视频播放器', () => this.openForActiveNote());
     this.addCommand({ id: 'open-player', name: '打开视频播放器（读当前笔记的 url）', callback: () => this.openForActiveNote() });
-    this.addCommand({ id: 'record-shot', name: '记时间戳 + 截图', hotkeys: [{ modifiers: ['Ctrl', 'Alt'], key: 'T' }], callback: () => this.postToPlayer('ts_shot') });
-    this.addCommand({ id: 'record-subs', name: '记时间戳 + 附近字幕', hotkeys: [{ modifiers: ['Ctrl', 'Alt', 'Shift'], key: 'T' }], callback: () => this.postToPlayer('ts_subs') });
-    this.addCommand({ id: 'record-ts', name: '只记时间戳', hotkeys: [{ modifiers: ['Ctrl', 'Alt'], key: 'S' }], callback: () => this.postToPlayer('ts_only') });
-    this.registerDomEvent(window, 'message', (ev) => this.onMessage(ev));
+    this.addCommand({ id: 'record-shot', name: '记时间戳 + 截图', hotkeys: [{ modifiers: ['Ctrl', 'Alt'], key: 'T' }], callback: () => this.record('ts_shot') });
+    this.addCommand({ id: 'record-subs', name: '记时间戳 + 附近字幕', hotkeys: [{ modifiers: ['Ctrl', 'Alt', 'Shift'], key: 'T' }], callback: () => this.record('ts_subs') });
+    this.addCommand({ id: 'record-ts', name: '只记时间戳', hotkeys: [{ modifiers: ['Ctrl', 'Alt'], key: 'S' }], callback: () => this.record('ts_only') });
     this.addSettingTab(new VideoCaptureSettings(this));
     this.ensureServer().then((ok) => logLine('ensureServer at load: ' + ok));
   }
 
-  onMessage(ev) {
-    const d = ev.data;
-    if (!d || d.source !== 'video-capture') return;
-    if (d.action === 'ready') { this.lastSid = d.sid; return; }
-    this.handleAction(d).catch((e) => { logLine('action error: ' + e); new Notice('视频笔记写入失败：' + (e && e.message || e)); });
-  }
-
-  postToPlayer(action) {
-    const view = this.getPlayerView();
-    if (!view || !view.frame) { new Notice('先打开视频播放器'); return; }
-    const w = view.frame.contentWindow;
-    if (w) w.postMessage({ source: 'video-capture-host', action: action }, '*');
-  }
-
-  getPlayerView() {
-    for (const l of this.app.workspace.getLeavesOfType(VIEW_TYPE)) if (l.view instanceof PlayerView) return l.view;
+  view() {
+    for (const l of this.app.workspace.getLeavesOfType(VIEW_TYPE)) if (l.view instanceof VideoPlayerView) return l.view;
     return null;
   }
 
@@ -116,8 +130,7 @@ module.exports = class VideoCapturePlugin extends Plugin {
     let leaf = this.app.workspace.getLeavesOfType(VIEW_TYPE)[0];
     if (!leaf) leaf = this.app.workspace.getLeaf('tab');
     await leaf.setViewState({ type: VIEW_TYPE, active: true });
-    const view = leaf.view;
-    if (view && view.load) await view.load(url, f.path);
+    if (leaf.view && leaf.view.load) await leaf.view.load(url, f ? f.path : '');
     this.app.workspace.revealLeaf(leaf);
   }
 
@@ -125,18 +138,16 @@ module.exports = class VideoCapturePlugin extends Plugin {
     const port = this.settings.serverPort;
     if (await this.ping(port)) return true;
     const script = this.settings.serverScript;
-    if (!script || !fs.existsSync(script)) { logLine('server script missing: ' + script); return false; }
+    if (!script || !fs.existsSync(script)) { logLine('server script missing'); return false; }
     const dir = path.dirname(this.settings.pythonPath);
     const pyw = fs.existsSync(path.join(dir, 'pythonw.exe')) ? path.join(dir, 'pythonw.exe') : this.settings.pythonPath;
     try {
       const args = ['-X', 'utf8', script, '--port', String(port)];
       if (this.settings.cookieFile && fs.existsSync(this.settings.cookieFile)) args.push('--cookies', this.settings.cookieFile);
-      const child = spawn(pyw, args, { detached: true, stdio: 'ignore', windowsHide: true, cwd: path.dirname(script) });
-      child.unref();
-      logLine('spawned server: ' + pyw + ' ' + args.join(' '));
-    } catch (e) { logLine('spawn error: ' + e); return false; }
+      spawn(pyw, args, { detached: true, stdio: 'ignore', windowsHide: true, cwd: path.dirname(script) }).unref();
+      logLine('spawned server');
+    } catch (e) { logLine('spawn error ' + e); return false; }
     for (let i = 0; i < 16; i++) { await new Promise((r) => setTimeout(r, 500)); if (await this.ping(port)) return true; }
-    logLine('server did not answer on port ' + port);
     return false;
   }
 
@@ -144,28 +155,32 @@ module.exports = class VideoCapturePlugin extends Plugin {
     try { const r = await requestUrl({ url: 'http://127.0.0.1:' + port + '/health', method: 'GET' }); return r.status === 200; } catch (e) { return false; }
   }
 
-  async handleAction(d) {
-    const notePath = d.note || (this.app.workspace.getActiveFile() || {}).path;
-    if (!notePath) { new Notice('不知道写哪篇笔记'); return; }
-    const t = d.t || 0, tt = d.tText || tsText(t), url = d.url || '';
+  async record(action) {
+    const v = this.view();
+    if (!v || !v.video || !v.sid) { new Notice('先打开视频播放器'); return; }
+    const t = v.video.currentTime || 0, tt = tsText(t), url = v.videoUrl;
     const lines = ['- [' + tt + '](' + linkFor(url, t) + ')'];
-    if (d.action === 'ts_shot') {
-      const embed = await this.saveShot(notePath, tt, d.sid, t);
-      if (embed) lines.push('  ' + embed);
-    } else if (d.action === 'ts_subs') {
-      if (d.near) for (const s of d.near) lines.push('  > [' + tsText(s.start) + '] ' + s.text);
-    } else if (d.action === 'clip') {
-      if (d.seg) lines.push('  > [' + tsText(d.seg.start) + '] ' + d.seg.text);
-    }
-    await this.insertLines(notePath, lines);
-    new Notice('已记录 ' + tt);
+    try {
+      if (action === 'ts_shot') { const embed = await this.saveShot(v.notePath, tt, v.sid, t); if (embed) lines.push('  ' + embed); }
+      if (action === 'ts_subs') {
+        if (!v.segs.length) await v.loadSubs();
+        for (const s of v.near(5)) lines.push('  > [' + tsText(s.start) + '] ' + s.text);
+      }
+      await this.insertLines(v.notePath, lines);
+      new Notice('已记录 ' + tt);
+    } catch (e) { logLine('record error ' + e); new Notice('写入失败：' + (e && e.message || e)); }
+  }
+
+  async insertClip(v, sg) {
+    try {
+      await this.insertLines(v.notePath, ['- [' + tsText(sg.start) + '](' + linkFor(v.videoUrl, sg.start) + ')', '  > ' + sg.text]);
+      new Notice('已摘录');
+    } catch (e) { new Notice('写入失败：' + (e && e.message || e)); }
   }
 
   async saveShot(notePath, tt, sid, t) {
-    if (!sid) { new Notice('还没有视频会话，稍后再试'); return ''; }
     const fmt = this.settings.shotFormat || 'jpg';
-    const url = 'http://127.0.0.1:' + this.settings.serverPort + '/frame/' + sid + '?t=' + t + '&format=' + fmt;
-    const r = await requestUrl({ url: url, method: 'GET' });
+    const r = await requestUrl({ url: 'http://127.0.0.1:' + this.settings.serverPort + '/frame/' + sid + '?t=' + t + '&format=' + fmt, method: 'GET' });
     const buf = r.arrayBuffer;
     if (!buf || buf.byteLength < 1024) { new Notice('抓帧失败'); return ''; }
     const base = safeName(String(notePath).split('/').pop().replace(/\.md$/, ''));
@@ -179,6 +194,7 @@ module.exports = class VideoCapturePlugin extends Plugin {
   }
 
   async insertLines(notePath, lines) {
+    if (!notePath) { new Notice('不知道写哪篇笔记'); return; }
     const file = this.app.vault.getAbstractFileByPath(notePath);
     if (!file) { new Notice('找不到笔记：' + notePath); return; }
     let text = await this.app.vault.read(file);
@@ -188,9 +204,7 @@ module.exports = class VideoCapturePlugin extends Plugin {
     if (idx >= 0) {
       const next = text.indexOf('\n## ', idx + marker.length);
       const at = next >= 0 ? next : text.length;
-      const before = text.slice(0, at).replace(/\s+$/, '');
-      const after = text.slice(at);
-      text = before + '\n\n' + block + '\n' + (after ? after.replace(/^\n+/, '\n') : '');
+      text = text.slice(0, at).replace(/\s+$/, '') + '\n\n' + block + '\n' + (text.slice(at) ? text.slice(at).replace(/^\n+/, '\n') : '');
     } else {
       text = text.replace(/\s+$/, '') + '\n\n' + marker + '\n\n' + block + '\n';
     }
@@ -198,18 +212,15 @@ module.exports = class VideoCapturePlugin extends Plugin {
   }
 };
 
-class UrlPrompt extends require('obsidian').Modal {
+class UrlPrompt extends Modal {
   constructor(plugin, notePath) { super(plugin.app); this.plugin = plugin; this.notePath = notePath; }
   onOpen() {
     const c = this.contentEl; c.empty(); c.createEl('h3', { text: '输入视频链接' });
     const input = c.createEl('input', { type: 'text', placeholder: 'https://www.bilibili.com/video/BV...' });
-    input.style.width = '100%';
-    c.createEl('br');
-    const btn = c.createEl('button', { text: '打开播放器' });
+    input.style.width = '100%'; c.createEl('br');
+    const btn = c.createEl('button', { text: '打开播放器', cls: 'mod-cta' });
     btn.onclick = async () => {
-      const url = input.value.trim();
-      if (!url) return;
-      this.close();
+      const url = input.value.trim(); if (!url) return; this.close();
       let leaf = this.plugin.app.workspace.getLeavesOfType(VIEW_TYPE)[0];
       if (!leaf) leaf = this.plugin.app.workspace.getLeaf('tab');
       await leaf.setViewState({ type: VIEW_TYPE, active: true });

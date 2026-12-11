@@ -271,7 +271,7 @@ module.exports = class VideoCapturePlugin extends Plugin {
     if (Platform.isMobile) return false;
     const port = this.settings.serverPort;
     const h = await this.health(port);
-    if (h && h.api >= 4) return true;
+    if (h && h.api >= 5) return true;
     if (h) { logLine('old server api=' + h.api + ', restarting'); await this.killOld(); }
     const script = this.settings.serverScript;
     if (!script || !fs.existsSync(script)) { logLine('server script missing'); return false; }
@@ -288,7 +288,7 @@ module.exports = class VideoCapturePlugin extends Plugin {
     for (let i = 0; i < 16; i++) {
       await new Promise((r) => setTimeout(r, 500));
       const hh = await this.health(port);
-      if (hh && hh.api >= 4) return true;
+      if (hh && hh.api >= 5) return true;
     }
     return false;
   }

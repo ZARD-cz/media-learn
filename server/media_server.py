@@ -346,7 +346,7 @@ class Handler(BaseHTTPRequestHandler):
                     data = f.read()
                 return self._bytes(data, "text/html; charset=utf-8")
             if path == "/health":
-                return self._json({"ok": True, "api": 4, "version": 1, "sessions": len(SESSIONS)})
+                return self._json({"ok": True, "api": 5, "version": 1, "sessions": len(SESSIONS)})
             if path == "/resolve":
                 try:
                     sid, s = resolve(q.get("url", [""])[0])

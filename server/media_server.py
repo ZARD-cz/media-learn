@@ -523,9 +523,13 @@ class Handler(BaseHTTPRequestHandler):
             cached_path = s.get("cache_audio") if audio else s.get("cache_video")
             if cached_path and os.path.exists(cached_path):
                 return self.serve_file(cached_path, "audio/mp4" if audio else "video/mp4")
+            log("stream cache miss", "audio" if audio else "video", sid, "path", str(cached_path))
         src_url = s.get("audio_url") if audio else s["stream_url"]
         if not src_url:
-            return self._json({"ok": False, "error": "没有音频轨"}, 404)
+            # 这条日志正是“播放器静音了视频却没有音频源”的诊断锚点
+            log("stream no source", "audio" if audio else "video", sid,
+                "cache", s.get("cache"), "muxed", bool(s.get("muxed")), "vhasaudio", bool(s.get("video_has_audio")))
+            return self._json({"ok": False, "error": "没有音频轨" if audio else "没有视频源"}, 404)
         rng = self.headers.get("Range")
         try:
             up = open_upstream(src_url, s["referer"], rng)

@@ -1,8 +1,0 @@
-v0.19.0 修复无声与相关 bug
-
-- server: 会话与缓存命中统一返回真实的 muxed / video_has_audio；分离音频轨拿不到时回退“视频+音频合一”格式，保证一定有声音
-- server: 老缓存只有 video.mp4 时用 ffprobe 探测是否自带音轨
-- server: cookies 每次 yt-dlp 调用使用临时副本，根治并发写回导致的 “does not look like a Netscape format cookies file”
-- server: /resolve 直接拦截空值与字面量 "undefined"，不再白跑 yt-dlp
-- plugin: 音频元素加载失败或 6 秒无数据时自动取消静音回退到视频自带音轨；新增 🔊 手动开关；空 url 直接提示；4 秒后记录音频解码字节数
-- plugin: onClose 暂停并解绑媒体元素，避免关闭视图后后台继续播放

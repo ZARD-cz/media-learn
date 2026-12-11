@@ -26,7 +26,11 @@ function tsText(t) {
 }
 function linkFor(url, t) {
   if (!url) return '';
-  if (url.indexOf('bilibili.com') >= 0) return url.split('?')[0].replace(/\/$/, '') + '/?t=' + Math.floor(t);
+  if (url.indexOf('bilibili.com') >= 0) {
+    const m = /[?&]p=(\d+)/.exec(url);
+    const base = url.split('?')[0].replace(/\/$/, '');
+    return m ? base + '/?p=' + m[1] + '&t=' + Math.floor(t) : base + '/?t=' + Math.floor(t);
+  }
   if (url.indexOf('youtu') >= 0) return url + (url.indexOf('?') >= 0 ? '&' : '?') + 't=' + Math.floor(t) + 's';
   return url + '#t=' + Math.floor(t);
 }

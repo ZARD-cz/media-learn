@@ -8,7 +8,7 @@ r"""视频缓存管理：下载视频轨/音频轨到库外缓存目录，支持
   <cache>/<平台>-<vid>/audio.m4a
   <cache>/<平台>-<vid>/subs.json
 """
-import os, json, time, threading, shutil, subprocess, urllib.request, urllib.error
+import os, re, json, time, threading, shutil, subprocess, urllib.request, urllib.error
 
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36"
 _LOCK = threading.RLock()
@@ -28,10 +28,33 @@ def init(cache_dir, max_gb=5, policy="always", max_height=1080):
     CFG["max_height"] = max_height
     os.makedirs(cache_dir, exist_ok=True)
     os.makedirs(os.path.join(cache_dir, "_tmp"), exist_ok=True)
+    migrate_legacy_keys()
 
 
-def key_of(platform, vid):
-    return "%s-%s" % (platform or "other", vid or "unknown")
+PAGE_RE = re.compile(r"[?&]p=(\d+)")
+
+
+def page_of(url):
+    """B站分 P 号；没有 p= 参数时算第 1 P。"""
+    m = PAGE_RE.search(url or "")
+    if not m:
+        return 1
+    try:
+        return max(1, int(m.group(1)))
+    except (TypeError, ValueError):
+        return 1
+
+
+def key_of(platform, vid, page=0):
+    """缓存键：分 P（page>1）单独一个键，避免不同分 P 互相覆盖。"""
+    key = "%s-%s" % (platform or "other", vid or "unknown")
+    try:
+        p = int(page or 0)
+    except (TypeError, ValueError):
+        p = 0
+    if p > 1:
+        key += "-p%d" % p
+    return key
 
 
 def dir_of(key):
@@ -64,6 +87,41 @@ def save_index(idx):
         _write(os.path.join(CFG["dir"], "index.json"), idx)
 
 
+def migrate_legacy_keys():
+    """老缓存键不含分 P 号：按 meta.url 里的 p= 改名成 -pN，避免不同分 P 共用一个目录。"""
+    idx = load_index()
+    changed = False
+    for key in list(idx.keys()):
+        if re.search(r"-p\d+$", key):
+            continue
+        meta = get_meta(key)
+        if not meta or not (meta.get("vid") or meta.get("platform")):
+            continue
+        page = page_of(meta.get("url") or idx[key].get("url") or "")
+        new_key = key_of(meta.get("platform"), meta.get("vid"), page)
+        if page <= 1 or new_key == key:
+            continue
+        old_dir, new_dir = dir_of(key), dir_of(new_key)
+        if os.path.exists(new_dir) or not os.path.isdir(old_dir):
+            continue
+        try:
+            os.rename(old_dir, new_dir)
+        except OSError as e:
+            log("migrate rename failed", key, e)
+            continue
+        meta["key"] = new_key
+        try:
+            _write(os.path.join(new_dir, "meta.json"), meta)
+        except OSError as e:
+            log("migrate meta failed", new_key, e)
+        idx[new_key] = idx.pop(key)
+        idx[new_key]["url"] = meta.get("url") or idx[new_key].get("url") or ""
+        changed = True
+        log("migrated cache key", key, "->", new_key)
+    if changed:
+        save_index(idx)
+
+
 def get_meta(key):
     return _read(os.path.join(dir_of(key), "meta.json"))
 
@@ -75,9 +133,9 @@ def is_ready(key):
     return os.path.exists(os.path.join(dir_of(key), "video.mp4"))
 
 
-def lookup(platform, vid):
+def lookup(platform, vid, page=0):
     """命中可用缓存时返回 key，否则 None。"""
-    key = key_of(platform, vid)
+    key = key_of(platform, vid, page)
     return key if is_ready(key) else None
 
 
@@ -180,7 +238,7 @@ def _download(url, dest, referer, on_progress=None):
 
 def start(session, video_url, audio_url, quality=""):
     """后台下载视频轨+音频轨；重复调用返回已有状态。"""
-    key = key_of(session.get("platform"), session.get("vid"))
+    key = key_of(session.get("platform"), session.get("vid"), session.get("page"))
     with _LOCK:
         if _STATE.get(key, {}).get("status") == "downloading":
             return {"status": "downloading", "key": key, "progress": _STATE[key].get("progress", 0)}

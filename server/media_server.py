@@ -62,8 +62,8 @@ def resolve(url):
     with LOCK:
         for sid, s in SESSIONS.items():
             if s["url"] == url and time.time() - s["ts"] < 600:
-                key = s.get("cache_key") or cm.key_of(s.get("platform"), s.get("vid"))
-                if key and cm.lookup(s.get("platform"), s.get("vid")):
+                key = s.get("cache_key") or cm.key_of(s.get("platform"), s.get("vid"), s.get("page"))
+                if key and cm.lookup(s.get("platform"), s.get("vid"), s.get("page")):
                     paths = cm.serve_paths(key)
                     meta = cm.get_meta(key) or {}
                     if paths.get("muxed"):
@@ -86,13 +86,14 @@ def resolve(url):
             info = ydl.extract_info(url, download=False)
     except Exception as e:
         platform, can, vid, emb = vc.canonical(url)
-        key = cm.key_of(platform, vid)
-        if cm.lookup(platform, vid):
+        page = vc.page_of(url)
+        key = cm.key_of(platform, vid, page)
+        if cm.lookup(platform, vid, page):
             sid = uuid.uuid4().hex[:12]
             meta = cm.get_meta(key) or {}
             s = {"sid": sid, "url": url, "ts": time.time(), "title": meta.get("title") or "",
                  "uploader": meta.get("uploader") or "", "duration": int(meta.get("duration") or 0),
-                 "platform": platform, "canonical_url": can, "vid": vid, "stream_url": "",
+                 "platform": platform, "canonical_url": can, "vid": vid, "page": page, "stream_url": "",
                  "stream_ext": "mp4", "height": meta.get("quality") or 0,
                  "referer": "https://www.bilibili.com/" if platform == "B站" else "",
                  "audio_url": "", "subtitles": [], "autosubs": [],
@@ -113,6 +114,7 @@ def resolve(url):
     if info.get("_type") == "playlist":
         info = (info.get("entries") or [info])[0]
     platform, can, vid, emb = vc.canonical(url)
+    page = vc.page_of(url)
     fmt = vc.pick_video_stream(info, CONFIG["max_height"])
     if not fmt and info.get("url"):
         fmt = {"url": info["url"], "ext": "mp4"}
@@ -123,7 +125,7 @@ def resolve(url):
         "sid": sid, "url": url, "ts": time.time(),
         "title": info.get("title") or "", "uploader": info.get("uploader") or "",
         "duration": int(info.get("duration") or 0), "platform": platform,
-        "canonical_url": can, "vid": vid,
+        "canonical_url": can, "vid": vid, "page": page,
         "stream_url": fmt.get("url"), "stream_ext": fmt.get("ext") or "mp4",
         "height": fmt.get("height") or 0,
         "referer": "https://www.bilibili.com/" if platform == "B站" else "",
@@ -131,10 +133,10 @@ def resolve(url):
         "subtitles": sorted((info.get("subtitles") or {}).keys()),
         "autosubs": sorted((info.get("automatic_captions") or {}).keys()),
     }
-    key = cm.key_of(platform, vid)
+    key = cm.key_of(platform, vid, page)
     s["cache_key"] = key
     s["cache_ready"] = False
-    if cm.lookup(platform, vid):
+    if cm.lookup(platform, vid, page):
         paths = cm.serve_paths(key)
         meta = cm.get_meta(key) or {}
         if paths.get("muxed"):
@@ -184,6 +186,7 @@ def public(s):
     out["cached"] = bool(s.get("cache_ready"))
     out["cache_size"] = s.get("cache_size", 0)
     out["cache_key"] = s.get("cache_key", "")
+    out["page"] = s.get("page", 1)
     return out
 
 

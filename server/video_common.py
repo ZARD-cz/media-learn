@@ -70,7 +70,19 @@ def safe_name(s):
 
 # ---------- 链接识别 ----------
 BV_RE = re.compile(r"(BV[0-9A-Za-z]{10})")
+PAGE_RE = re.compile(r"[?&]p=(\d+)")
 YT_RE = re.compile(r"(?:youtu\.be/|youtube\.com/(?:watch\?[^#]*v=|shorts/|embed/|live/))([0-9A-Za-z_-]{6,})")
+
+
+def page_of(url):
+    """B站分 P 号；没有 p= 参数时算第 1 P。"""
+    m = PAGE_RE.search(url or "")
+    if not m:
+        return 1
+    try:
+        return max(1, int(m.group(1)))
+    except (TypeError, ValueError):
+        return 1
 
 
 def canonical(url):
@@ -79,8 +91,11 @@ def canonical(url):
     m = BV_RE.search(url)
     if m:
         bv = m.group(1)
+        p = page_of(url)
         can = "https://www.bilibili.com/video/%s" % bv
-        return "B站", can, bv, can + "/"
+        if p > 1:
+            can += "?p=%d" % p
+        return "B站", can, bv, can
     m = YT_RE.search(url)
     if m:
         vid = m.group(1)
@@ -97,8 +112,8 @@ def ts_link(url, sec):
     """把视频链接变成带时间跳转的链接（B站 ?t=秒，YouTube &t=秒）"""
     platform, can, vid, emb = canonical(url)
     if platform == "B站":
-        base = can.rstrip("/")
-        return "%s/?t=%d" % (base, int(sec))
+        sep = "&" if "?" in can else "/?"
+        return "%s%st=%d" % (can, sep, int(sec))
     if platform == "YouTube":
         if "?" in can:
             return "%s&t=%ds" % (can, int(sec))

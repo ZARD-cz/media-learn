@@ -48,6 +48,15 @@ class VideoPlayerView extends ItemView {
 
   async load(url, notePath) {
     this.videoUrl = url; this.notePath = notePath || '';
+    // 换视频/重开播放器时先显式停掉上一轮的媒体元素：从 DOM 移除不会暂停播放，
+    // 残留的 video/audio 会继续出声、继续被看门狗驱动，表现为“反复播一小段/自动暂停”。
+    if (this._watch) { clearInterval(this._watch); this._watch = null; }
+    for (const el of [this.audio, this.video]) {
+      if (!el) continue;
+      try { el.pause(); } catch (e) {}
+      try { el.removeAttribute('src'); el.load(); } catch (e) {}
+    }
+    this.audio = null; this.video = null; this.ended = false;
     const c = this.contentEl; c.empty(); c.addClass('video-capture-container');
     const bar = c.createDiv({ cls: 'vc-bar' });
     const bShot = bar.createEl('button', { text: '📌 时间戳+截图', cls: 'mod-cta' });
@@ -115,10 +124,19 @@ class VideoPlayerView extends ItemView {
     const v = stage.createEl('video', { cls: 'vc-video' });
     v.controls = true; v.autoplay = true; v.preload = 'auto';
     v.src = API_BASE + '/stream/' + s.sid + (API_TOKEN ? ('?token=' + encodeURIComponent(API_TOKEN)) : '');
-    v.onerror = () => { status.setText('视频加载失败（直链可能过期，重开播放器）'); };
+    const dbg = (tag) => {
+      try {
+        logLine('media ' + tag + ' t=' + v.currentTime.toFixed(2) + ' dur=' + (isFinite(v.duration) ? v.duration.toFixed(2) : '?')
+          + ' rs=' + v.readyState + ' buf=' + (v.buffered.length ? v.buffered.end(v.buffered.length - 1).toFixed(2) : '-'));
+      } catch (e) {}
+    };
+    v.onerror = () => { dbg('video-error ' + (v.error && v.error.code)); status.setText('视频加载失败（直链可能过期，重开播放器）'); };
     v.ontimeupdate = () => {
       clock.setText(tsText(v.currentTime) + ' / ' + tsText(s.duration));
-      if (this.audio && Math.abs(this.audio.currentTime - v.currentTime) > 0.4) this.audio.currentTime = v.currentTime;
+      // 只在音频确实在播放且有足够缓冲时纠偏，避免把正在缓冲的音频反复 seek 成“复读一小段”
+      if (this.audio && !this.audio.paused && this.audio.readyState >= 3 && Math.abs(this.audio.currentTime - v.currentTime) > 0.75) {
+        this.audio.currentTime = v.currentTime;
+      }
       this.syncSubs();
     };
     this.wantPlay = false;
@@ -132,7 +150,7 @@ class VideoPlayerView extends ItemView {
     }
     const resume = () => {
       const v0 = this.video;
-      if (!v0 || !this.wantPlay) return;
+      if (!v0 || !this.wantPlay || this.ended || v0.ended) return;
       if (v0.paused) { const r = v0.play(); if (r && r.catch) r.catch(() => {}); }
       const au = this.audio;
       if (!au) return;
@@ -147,17 +165,29 @@ class VideoPlayerView extends ItemView {
         au.currentTime = v0.currentTime;
       }
     };
-    v.addEventListener('waiting', () => { if (this.audio && !this.audio.paused) this.audio.pause(); });
-    v.addEventListener('stalled', () => { if (this.audio && !this.audio.paused) this.audio.pause(); });
+    v.addEventListener('waiting', () => { dbg('waiting'); if (this.audio && !this.audio.paused) this.audio.pause(); });
+    v.addEventListener('stalled', () => { dbg('stalled'); if (this.audio && !this.audio.paused) this.audio.pause(); });
     v.addEventListener('seeking', () => { if (this.audio && !this.audio.paused) this.audio.pause(); });
-    v.addEventListener('playing', () => resume());
+    v.addEventListener('playing', () => { dbg('playing'); resume(); });
     v.addEventListener('canplay', () => { if (this.wantPlay) resume(); });
     v.addEventListener('seeked', () => { if (this.audio) this.audio.currentTime = v.currentTime; if (this.wantPlay) resume(); });
+    v.addEventListener('ended', () => {
+      this.ended = true; this.wantPlay = false;
+      if (this.audio) this.audio.pause();
+      dbg('ended');
+    });
     v.onplay = () => {
+      this.ended = false;
       this.wantPlay = true;
       if (this.audio) { this.audio.currentTime = v.currentTime; const r = this.audio.play(); if (r && r.catch) r.catch(() => {}); }
     };
     v.onpause = () => {
+      // 播完时的 pause 不是用户操作：不能再被“失焦自动恢复”拉回开头重播
+      if (this.ended || v.ended || (isFinite(v.duration) && v.duration > 0 && v.duration - v.currentTime < 0.35)) {
+        this.ended = true; this.wantPlay = false;
+        if (this.audio) this.audio.pause();
+        return;
+      }
       if (this.wantPlay && (document.visibilityState === 'hidden' || !document.hasFocus())) { setTimeout(resume, 150); return; }
       this.wantPlay = false;
       if (this.audio) this.audio.pause();

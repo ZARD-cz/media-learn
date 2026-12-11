@@ -13,7 +13,7 @@ r"""视频播放/抓帧/字幕本地服务（只监听 127.0.0.1）。
   python media_server.py --port 8799 --cookies "E:\Obsidian\_tools\video\cookies.txt"
   python media_server.py --port 8799 --proxy "http://127.0.0.1:7890"   # YouTube 用
 """
-import os, re, sys, json, time, uuid, argparse, threading, urllib.parse, urllib.request, urllib.error
+import os, re, sys, json, time, uuid, argparse, threading, subprocess, urllib.parse, urllib.request, urllib.error, shutil, tempfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -42,12 +42,41 @@ def log(*a):
         pass
 
 
+_COOKIE_TMP = []
+
+
+def _cookie_copy():
+    """每次 yt-dlp 调用都用独立临时副本：yt-dlp 退出时会把 cookie jar 写回文件，
+    多个解析/缓存线程共用同一份会短暂写到半截，别的线程读到的就是
+    “does not look like a Netscape format cookies file”。"""
+    src = CONFIG["cookies"]
+    if not (src and os.path.exists(src)):
+        return ""
+    now = time.time()
+    for p in list(_COOKIE_TMP):
+        try:
+            if now - os.path.getmtime(p) > 600:
+                os.remove(p); _COOKIE_TMP.remove(p)
+        except OSError:
+            if p in _COOKIE_TMP:
+                _COOKIE_TMP.remove(p)
+    try:
+        fd, tmp = tempfile.mkstemp(prefix="vc-cookies-", suffix=".txt")
+        os.close(fd)
+        shutil.copyfile(src, tmp)
+        _COOKIE_TMP.append(tmp)
+        return tmp
+    except OSError:
+        return src
+
+
 def ytdlp_opts(**kw):
     import yt_dlp
     o = {"quiet": True, "no_warnings": True, "noplaylist": True, "skip_download": True,
          "retries": 3, "socket_timeout": 25}
-    if CONFIG["cookies"] and os.path.exists(CONFIG["cookies"]):
-        o["cookiefile"] = CONFIG["cookies"]
+    cookie = _cookie_copy()
+    if cookie:
+        o["cookiefile"] = cookie
     if CONFIG["proxy"]:
         o["proxy"] = CONFIG["proxy"]
     o.update(kw)
@@ -68,10 +97,12 @@ def resolve(url):
                     meta = cm.get_meta(key) or {}
                     if paths.get("muxed"):
                         s.update({"cache_ready": True, "cache": "ready", "cache_size": meta.get("size", 0),
-                                  "cache_video": paths["muxed"], "cache_audio": None, "audio_url": ""})
+                                  "cache_video": paths["muxed"], "cache_audio": None, "audio_url": "",
+                                  "muxed": True, "video_has_audio": True})
                     else:
                         s.update({"cache_ready": True, "cache": "ready", "cache_size": meta.get("size", 0),
-                                  "cache_video": paths["video"], "cache_audio": paths["audio"]})
+                                  "cache_video": paths["video"], "cache_audio": paths["audio"],
+                                  "muxed": False, "video_has_audio": False})
                     cm.touch(key)
                 elif key:
                     try:
@@ -103,8 +134,10 @@ def resolve(url):
                 s["cache_video"] = paths["muxed"]
                 s["cache_audio"] = None
                 s["audio_url"] = ""
+                s["muxed"], s["video_has_audio"] = True, True
             else:
                 s["cache_video"], s["cache_audio"] = paths["video"], paths["audio"]
+                s["muxed"], s["video_has_audio"] = False, False
             with LOCK:
                 SESSIONS[sid] = s
             cm.touch(key)
@@ -120,6 +153,13 @@ def resolve(url):
         fmt = {"url": info["url"], "ext": "mp4"}
     if not fmt:
         raise RuntimeError("拿不到视频流（可能需要登录 cookies 或代理）")
+    audio_fmt = pick_audio_stream(info)
+    if not audio_fmt and (fmt.get("acodec") or "none") == "none":
+        # 分离音频轨拿不到时，退回“视频+音频合一”的完整格式，宁可掉一点清晰度也不能没声音
+        comb = pick_combined(info, CONFIG["max_height"])
+        if comb:
+            log("no audio-only stream; fallback to combined height", comb.get("height"), "ext", comb.get("ext"))
+            fmt = comb
     sid = uuid.uuid4().hex[:12]
     s = {
         "sid": sid, "url": url, "ts": time.time(),
@@ -129,7 +169,9 @@ def resolve(url):
         "stream_url": fmt.get("url"), "stream_ext": fmt.get("ext") or "mp4",
         "height": fmt.get("height") or 0,
         "referer": "https://www.bilibili.com/" if platform == "B站" else "",
-        "audio_url": (pick_audio_stream(info) or {}).get("url") or "",
+        "audio_url": (audio_fmt or {}).get("url") or "",
+        "video_has_audio": (fmt.get("acodec") or "none") != "none",
+        "muxed": False,
         "subtitles": sorted((info.get("subtitles") or {}).keys()),
         "autosubs": sorted((info.get("automatic_captions") or {}).keys()),
     }
@@ -141,10 +183,14 @@ def resolve(url):
         meta = cm.get_meta(key) or {}
         if paths.get("muxed"):
             s.update({"cache_ready": True, "cache": "ready", "cache_size": meta.get("size", 0),
-                      "cache_video": paths["muxed"], "cache_audio": None, "audio_url": ""})
+                      "cache_video": paths["muxed"], "cache_audio": None, "audio_url": "",
+                      "muxed": True, "video_has_audio": True})
         else:
             s.update({"cache_ready": True, "cache": "ready", "cache_size": meta.get("size", 0),
                       "cache_video": paths["video"], "cache_audio": paths["audio"]})
+            # 命中“只有 video.mp4”的老缓存：看真实文件里有没有音轨
+            s["muxed"] = False
+            s["video_has_audio"] = False if paths.get("audio") else _probe_has_audio(paths.get("video"))
         cm.touch(key)
     else:
         st = cm.status(key)
@@ -157,7 +203,8 @@ def resolve(url):
                 log("cache start failed", repr(e)[:200])
     with LOCK:
         SESSIONS[sid] = s
-    log("resolve", platform, vid or "", s["title"][:40], "height", s["height"], "cache", s.get("cache"))
+    log("resolve", platform, vid or "", s["title"][:40], "height", s["height"], "cache", s.get("cache"),
+        "audio", bool(s.get("audio_url")), "vhasaudio", bool(s.get("video_has_audio")))
     return sid, s
 
 
@@ -178,10 +225,49 @@ def pick_audio_stream(info):
     return best
 
 
+def _probe_has_audio(path):
+    """ffprobe 判断文件里有没有音频流：老缓存里的 video.mp4 可能是“视频+音频合一”。"""
+    if not path or not os.path.exists(path):
+        return False
+    ff = ""
+    try:
+        ff = vc.ffmpeg_path() or ""
+    except Exception:
+        ff = ""
+    probe = os.path.join(os.path.dirname(ff), "ffprobe.exe" if os.name == "nt" else "ffprobe") if ff else "ffprobe"
+    try:
+        p = subprocess.run([probe, "-v", "error", "-select_streams", "a", "-show_entries", "stream=index",
+                            "-of", "csv=p=0", path], capture_output=True, timeout=30)
+        return bool((p.stdout or b"").strip())
+    except Exception:
+        return False
+
+
+def pick_combined(info, max_height=1080):
+    """视频+音频合一的格式（http 直链），分离音频轨不可用时兜底，保证有声音。"""
+    best, score = None, None
+    for f in info.get("formats") or []:
+        u = f.get("url")
+        if not u or f.get("acodec") in (None, "none") or f.get("vcodec") in (None, "none"):
+            continue
+        if not str(f.get("protocol") or "").startswith(("http", "m3u8")):
+            continue
+        h = f.get("height") or 0
+        if max_height and h and h > max_height:
+            continue
+        sc = (h or 0, f.get("tbr") or 0)
+        if score is None or sc > score:
+            best, score = f, sc
+    return best
+
+
 def public(s):
     out = {k: s[k] for k in ("sid", "url", "title", "uploader", "duration", "platform",
                               "canonical_url", "vid", "stream_ext", "height", "subtitles", "autosubs")}
     out["audio"] = bool(s.get("audio_url") or s.get("cache_audio"))
+    # 视频流本身是否自带音轨（muxed / 合一格式）：插件据此判断能不能静音视频
+    out["video_has_audio"] = bool(s.get("video_has_audio"))
+    out["muxed"] = bool(s.get("muxed"))
     out["cache"] = s.get("cache") or "none"
     out["cached"] = bool(s.get("cache_ready"))
     out["cache_size"] = s.get("cache_size", 0)
@@ -351,8 +437,13 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/health":
                 return self._json({"ok": True, "api": 6, "version": 1, "sessions": len(SESSIONS)})
             if path == "/resolve":
+                raw = q.get("url", [""])[0]
+                if not raw or raw.strip().lower() in ("undefined", "null") or not raw.strip().startswith(("http://", "https://")):
+                    # 空/字面量 "undefined" 的请求直接挡掉，别再让 yt-dlp 白跑一两秒
+                    log("resolve bad url", repr(raw)[:120], "ua", (self.headers.get("User-Agent") or "")[:120])
+                    return self._json({"ok": False, "error": "视频链接为空或无效：" + str(raw)[:80]}, 400)
                 try:
-                    sid, s = resolve(q.get("url", [""])[0])
+                    sid, s = resolve(raw)
                 except Exception as e:
                     log("resolve failed", repr(e)[:300])
                     return self._json({"ok": False, "error": "解析失败：" + str(e)[:300]}, 400)

@@ -44,9 +44,28 @@ class VideoPlayerView extends ItemView {
   getDisplayText() { return '视频播放器'; }
   getIcon() { return 'play-circle'; }
   async onOpen() { this.contentEl.addClass('video-capture-container'); }
-  async onClose() { if (this._cachePoll) clearInterval(this._cachePoll); this._cachePoll = null; this.contentEl.empty(); }
+  async onClose() {
+    if (this._cachePoll) clearInterval(this._cachePoll);
+    this._cachePoll = null;
+    if (this._watch) { clearInterval(this._watch); this._watch = null; }
+    // 关掉视图要真的停掉媒体：只清 DOM 的话 video/audio 会继续在后台播放、继续下载
+    for (const el of [this.audio, this.video]) {
+      if (!el) continue;
+      try { el.pause(); } catch (e) {}
+      try { el.removeAttribute('src'); el.load(); } catch (e) {}
+    }
+    this.audio = null; this.video = null; this.ended = true; this.wantPlay = false;
+    this.contentEl.empty();
+  }
 
   async load(url, notePath) {
+    logLine('load url=' + String(url).slice(0, 200) + ' note=' + (notePath || ''));
+    if (!url || url === 'undefined' || url === 'null' || !/^https?:/i.test(String(url))) {
+      // 空链接直接拦掉：否则会拿字符串 "undefined" 去请求 /resolve，服务端报
+      // 「'undefined' is not a valid URL」，白等一两秒
+      if (this.contentEl) { this.contentEl.empty(); this.contentEl.createDiv({ cls: 'vc-status', text: '这条笔记没有可用的视频链接（frontmatter 里的 url 为空）' }); }
+      return;
+    }
     this.videoUrl = url; this.notePath = notePath || '';
     // 换视频/重开播放器时先显式停掉上一轮的媒体元素：从 DOM 移除不会暂停播放，
     // 残留的 video/audio 会继续出声、继续被看门狗驱动，表现为“反复播一小段/自动暂停”。
@@ -64,6 +83,7 @@ class VideoPlayerView extends ItemView {
     const bOnly = bar.createEl('button', { text: '⏱ 仅时间戳' });
     const bDraw = bar.createEl('button', { text: '🔤 字幕' });
     const bCache = bar.createEl('button', { text: '💾 缓存' });
+    const bMute = bar.createEl('button', { text: '🔊' });
     const clock = bar.createEl('span', { cls: 'vc-clock', text: '--:--' });
     const stage = c.createDiv({ cls: 'vc-stage' });
     const status = stage.createDiv({ cls: 'vc-status', text: '正在解析视频…' });
@@ -81,6 +101,8 @@ class VideoPlayerView extends ItemView {
     catch (e) { status.setText('解析失败：' + (e && e.message || e)); return; }
     if (!j || !j.ok) { status.setText('解析失败：' + ((j && j.error) || '未知错误')); return; }
     const s = j.session; this.sid = s.sid; this.segs = [];
+    logLine('resolved sid=' + s.sid + ' audio=' + !!s.audio + ' vhasaudio=' + !!s.video_has_audio
+      + ' muxed=' + !!s.muxed + ' cache=' + s.cache + ' cached=' + !!s.cached + ' dur=' + s.duration + ' page=' + (s.page || 1));
     this.cacheState = { status: s.cached ? 'ready' : (s.cache || 'none'), size: s.cache_size || 0, key: s.cache_key || '', progress: 0 };
     const fmtSize = (n) => !n ? '' : (n >= 1073741824 ? (n / 1073741824).toFixed(2) + ' GB' : (n >= 1048576 ? Math.round(n / 1048576) + ' MB' : Math.round(n / 1024) + ' KB'));
     const updCache = () => {
@@ -131,6 +153,15 @@ class VideoPlayerView extends ItemView {
       } catch (e) {}
     };
     v.onerror = () => { dbg('video-error ' + (v.error && v.error.code)); status.setText('视频加载失败（直链可能过期，重开播放器）'); };
+    v.addEventListener('loadedmetadata', () => dbg('loadedmetadata'));
+    // 4 秒后回报真实的音频解码字节数，用来判断“有声音”这件事到底断在哪一层
+    setTimeout(() => {
+      if (this.video !== v) return;
+      let bytes = -1;
+      try { bytes = v.webkitAudioDecodedByteCount; } catch (e) {}
+      logLine('audio-probe sid=' + s.sid + ' muted=' + v.muted + ' decodedBytes=' + bytes
+        + ' rs=' + v.readyState + ' t=' + v.currentTime.toFixed(2) + ' vhasaudio=' + !!s.video_has_audio);
+    }, 4000);
     v.ontimeupdate = () => {
       clock.setText(tsText(v.currentTime) + ' / ' + tsText(s.duration));
       // 只在音频确实在播放且有足够缓冲时纠偏，避免把正在缓冲的音频反复 seek 成“复读一小段”
@@ -139,14 +170,48 @@ class VideoPlayerView extends ItemView {
       }
       this.syncSubs();
     };
+    bMute.onclick = () => {
+      v.muted = !v.muted;
+      bMute.setText(v.muted ? '🔇' : '🔊');
+      logLine('manual mute toggle muted=' + v.muted + ' sid=' + s.sid);
+    };
     this.wantPlay = false;
+    // 只有真正建出可选音频源时才静音视频；否则一律保持有声
+    const giveUpAudio = (why) => {
+      this.audio = null;
+      try { au0.pause(); } catch (e) {}
+      v.muted = false;
+      logLine('audio fallback (' + why + ') -> unmute video sid=' + s.sid);
+    };
+    let au0 = null;
+    v.muted = false;
     if (s.audio) {
       const au = stage.createEl('audio', { cls: 'vc-audio' });
+      au0 = au;
       au.src = API_BASE + '/audio/' + s.sid + (API_TOKEN ? ('?token=' + encodeURIComponent(API_TOKEN)) : '');
       au.preload = 'auto';
+      au.volume = 1;
       v.muted = true;
       this.audio = au;
+      logLine('audio element sid=' + s.sid + ' vhasaudio=' + !!s.video_has_audio + ' muxed=' + !!s.muxed);
+      au.addEventListener('error', () => {
+        const code = au.error && au.error.code;
+        logLine('audio error code=' + code + ' vhasaudio=' + !!s.video_has_audio);
+        if (s.video_has_audio) { giveUpAudio('error ' + code); new Notice('音频轨加载失败，已切回视频自带音轨'); }
+        else { this.audio = null; new Notice('音频轨加载失败，这条视频可能没有声音'); }
+      });
       v.onseeked = () => { au.currentTime = v.currentTime; };
+      // 兜底：6 秒还拿不到音频数据就不硬等，视频流自带音轨时直接取消静音
+      setTimeout(() => {
+        if (this.video !== v || this.audio !== au) return;
+        if (v.muted && au.readyState < 2) {
+          logLine('audio stall rs=' + au.readyState + ' vhasaudio=' + !!s.video_has_audio);
+          if (s.video_has_audio) { giveUpAudio('stalled'); new Notice('音频轨没响应，已切回视频自带音轨'); }
+        }
+      }, 6000);
+    } else if (!s.video_has_audio) {
+      logLine('WARN no audio track at all sid=' + s.sid + ' muxed=' + !!s.muxed + ' cached=' + !!s.cached);
+      new Notice('⚠️ 这条视频没有可用的音频轨');
     }
     const resume = () => {
       const v0 = this.video;

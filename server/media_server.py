@@ -179,7 +179,7 @@ def pick_audio_stream(info):
 def public(s):
     out = {k: s[k] for k in ("sid", "url", "title", "uploader", "duration", "platform",
                               "canonical_url", "vid", "stream_ext", "height", "subtitles", "autosubs")}
-    out["audio"] = bool(s.get("audio_url"))
+    out["audio"] = bool(s.get("audio_url") or s.get("cache_audio"))
     out["cache"] = s.get("cache") or "none"
     out["cached"] = bool(s.get("cache_ready"))
     out["cache_size"] = s.get("cache_size", 0)
@@ -346,7 +346,7 @@ class Handler(BaseHTTPRequestHandler):
                     data = f.read()
                 return self._bytes(data, "text/html; charset=utf-8")
             if path == "/health":
-                return self._json({"ok": True, "api": 5, "version": 1, "sessions": len(SESSIONS)})
+                return self._json({"ok": True, "api": 6, "version": 1, "sessions": len(SESSIONS)})
             if path == "/resolve":
                 try:
                     sid, s = resolve(q.get("url", [""])[0])

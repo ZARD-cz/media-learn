@@ -27,3 +27,12 @@ python -X utf8 server/media_server.py --port 8799 --cookies cookies.txt
 ## 安卓独立运行（Termux）
 
 见 [docs/termux-android.md](docs/termux-android.md)：在手机上跑本机服务，插件连 127.0.0.1:8799。
+
+## 视频缓存（v0.17）
+
+- 策略：默认**总是缓存**，解析成功后服务端后台边下边看（视频轨 + 音频轨），播放器工具条显示 `💾 缓存中 xx%` / `💾 已缓存 xxMB`。
+- 目录：`--cache-dir`，Windows 默认 `E:\Obsidian\_video_cache`，其他平台默认仓库上级目录 `_video_cache`；上限 `--cache-max-gb`（默认 5GB），超出按 LRU（最久未看）自动清理。
+- 内容：每个视频 `cache/<平台>-<vid>/` 下 `meta.json`、`video.mp4`、`audio.m4a`、`subs.json`（抓到字幕时）。
+- 缓存命中：`/resolve` 返回 `cached: true`，播放/声音/字幕/截图全部走本地文件，**断网也能看**；未命中才走在线代理。
+- 接口：`/cache/list`、`/cache/status/<key>`、`/cache/start?url=`、`/cache/delete/<key>`、`/cache/clear`。
+- 说明：缓存不随 Obsidian Sync 同步；移动端暂不做缓存，手机连电脑时缓存落在电脑上。

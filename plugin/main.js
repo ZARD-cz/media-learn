@@ -40,7 +40,7 @@ class VideoPlayerView extends ItemView {
   getDisplayText() { return '视频播放器'; }
   getIcon() { return 'play-circle'; }
   async onOpen() { this.contentEl.addClass('video-capture-container'); }
-  async onClose() { this.contentEl.empty(); }
+  async onClose() { if (this._cachePoll) clearInterval(this._cachePoll); this._cachePoll = null; this.contentEl.empty(); }
 
   async load(url, notePath) {
     this.videoUrl = url; this.notePath = notePath || '';
@@ -50,6 +50,7 @@ class VideoPlayerView extends ItemView {
     const bSubs = bar.createEl('button', { text: '📝 时间戳+字幕' });
     const bOnly = bar.createEl('button', { text: '⏱ 仅时间戳' });
     const bDraw = bar.createEl('button', { text: '🔤 字幕' });
+    const bCache = bar.createEl('button', { text: '💾 缓存' });
     const clock = bar.createEl('span', { cls: 'vc-clock', text: '--:--' });
     const stage = c.createDiv({ cls: 'vc-stage' });
     const status = stage.createDiv({ cls: 'vc-status', text: '正在解析视频…' });
@@ -67,6 +68,45 @@ class VideoPlayerView extends ItemView {
     catch (e) { status.setText('解析失败：' + (e && e.message || e)); return; }
     if (!j || !j.ok) { status.setText('解析失败：' + ((j && j.error) || '未知错误')); return; }
     const s = j.session; this.sid = s.sid; this.segs = [];
+    this.cacheState = { status: s.cached ? 'ready' : (s.cache || 'none'), size: s.cache_size || 0, key: s.cache_key || '', progress: 0 };
+    const fmtSize = (n) => !n ? '' : (n >= 1073741824 ? (n / 1073741824).toFixed(2) + ' GB' : (n >= 1048576 ? Math.round(n / 1048576) + ' MB' : Math.round(n / 1024) + ' KB'));
+    const updCache = () => {
+      const st = this.cacheState || {};
+      if (st.status === 'ready') bCache.setText('💾 已缓存 ' + fmtSize(st.size));
+      else if (st.status === 'downloading') bCache.setText('💾 缓存中 ' + Math.round((st.progress || 0) * 100) + '%');
+      else if (st.status === 'failed') bCache.setText('💾 缓存失败');
+      else bCache.setText('💾 缓存');
+    };
+    updCache();
+    const pollCache = async () => {
+      if (!this.cacheState || !this.cacheState.key) return;
+      try {
+        const r = await requestUrl({ url: API_BASE + '/cache/status/' + encodeURIComponent(this.cacheState.key), headers: apiHeaders(), method: 'GET' }).json;
+        if (r && r.ok) { this.cacheState.status = r.status; this.cacheState.progress = r.progress || 0; if (r.total) this.cacheState.size = 0; updCache(); }
+      } catch (e) {}
+    };
+    const startPoll = () => {
+      if (this._cachePoll) clearInterval(this._cachePoll);
+      this._cachePoll = setInterval(async () => {
+        await pollCache();
+        if (this.cacheState.status !== 'downloading') {
+          clearInterval(this._cachePoll); this._cachePoll = null;
+          if (this.cacheState.status === 'ready') {
+            try { const r = await requestUrl({ url: API_BASE + '/cache/list', headers: apiHeaders(), method: 'GET' }).json; const it = (r.items || []).find((x) => x.key === this.cacheState.key); if (it) this.cacheState.size = it.size; updCache(); } catch (e) {}
+            new Notice('视频已缓存完成');
+          }
+        }
+      }, 2000);
+    };
+    if (this.cacheState.status === 'downloading') startPoll();
+    bCache.onclick = async () => {
+      if (!this.cacheState.key) { new Notice('没有缓存标识'); return; }
+      try {
+        await requestUrl({ url: API_BASE + '/cache/start?url=' + encodeURIComponent(this.videoUrl), headers: apiHeaders(), method: 'GET' });
+        this.cacheState.status = 'downloading'; this.cacheState.progress = 0; updCache(); startPoll();
+      } catch (e) { new Notice('启动缓存失败：' + (e && e.message || e)); }
+    };
+    this.register(() => { if (this._cachePoll) clearInterval(this._cachePoll); });
     status.remove();
     const v = stage.createEl('video', { cls: 'vc-video' });
     v.controls = true; v.autoplay = true;
@@ -213,7 +253,7 @@ module.exports = class VideoCapturePlugin extends Plugin {
     if (Platform.isMobile) return false;
     const port = this.settings.serverPort;
     const h = await this.health(port);
-    if (h && h.api >= 3) return true;
+    if (h && h.api >= 4) return true;
     if (h) { logLine('old server api=' + h.api + ', restarting'); await this.killOld(); }
     const script = this.settings.serverScript;
     if (!script || !fs.existsSync(script)) { logLine('server script missing'); return false; }
@@ -230,7 +270,7 @@ module.exports = class VideoCapturePlugin extends Plugin {
     for (let i = 0; i < 16; i++) {
       await new Promise((r) => setTimeout(r, 500));
       const hh = await this.health(port);
-      if (hh && hh.api >= 3) return true;
+      if (hh && hh.api >= 4) return true;
     }
     return false;
   }
@@ -368,5 +408,13 @@ class VideoCaptureSettings extends PluginSettingTab {
     add('服务地址（手机端填电脑局域网地址）', 'baseUrl');
     add('访问 token（手机端与电脑端一致）', 'token');
     new Setting(c).setName('截图格式').addDropdown((d) => d.addOption('jpg', 'jpg').addOption('png', 'png').setValue(this.plugin.settings.shotFormat).onChange(async (v) => { this.plugin.settings.shotFormat = v; await this.plugin.saveData(this.plugin.settings); }));
+    const fmt = (n) => !n ? '0 B' : (n >= 1073741824 ? (n / 1073741824).toFixed(2) + ' GB' : (n >= 1048576 ? Math.round(n / 1048576) + ' MB' : Math.round(n / 1024) + ' KB'));
+    new Setting(c).setName('视频缓存用量').setDesc('缓存目录由服务端 --cache-dir 决定（默认 E:\Obsidian\_video_cache，上限 5GB）').addButton((b) => b.setButtonText('查用量').onClick(async () => {
+      try { const r = await requestUrl({ url: API_BASE + '/cache/list', headers: apiHeaders(), method: 'GET' }).json; new Notice('已缓存 ' + (r.items || []).length + ' 个视频 · 已用 ' + fmt(r.used) + ' / 上限 ' + fmt(r.max)); }
+      catch (e) { new Notice('查询失败：' + (e && e.message || e)); }
+    })).addButton((b) => b.setButtonText('清理全部').onClick(async () => {
+      try { await requestUrl({ url: API_BASE + '/cache/clear', headers: apiHeaders(), method: 'GET' }); new Notice('缓存已清空'); }
+      catch (e) { new Notice('清理失败：' + (e && e.message || e)); }
+    }));
   }
 }

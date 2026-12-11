@@ -18,11 +18,13 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import video_common as vc
+import cache_manager as cm
 
 UA = vc.UA
 SESSIONS = {}
 LOCK = threading.Lock()
-CONFIG = {"cookies": "", "proxy": "", "max_height": 1080, "frame_format": "jpg", "token": ""}
+CONFIG = {"cookies": "", "proxy": "", "max_height": 1080, "frame_format": "jpg", "token": "",
+          "cache_dir": "", "cache_max_gb": 5, "cache_policy": "always"}
 SERVER_DIR = os.path.dirname(os.path.abspath(__file__))
 
 
@@ -60,11 +62,45 @@ def resolve(url):
     with LOCK:
         for sid, s in SESSIONS.items():
             if s["url"] == url and time.time() - s["ts"] < 600:
+                key = s.get("cache_key") or cm.key_of(s.get("platform"), s.get("vid"))
+                if key and cm.lookup(s.get("platform"), s.get("vid")):
+                    paths = cm.serve_paths(key)
+                    meta = cm.get_meta(key) or {}
+                    s.update({"cache_ready": True, "cache": "ready", "cache_size": meta.get("size", 0),
+                              "cache_video": paths["video"], "cache_audio": paths["audio"]})
+                    cm.touch(key)
+                elif key:
+                    try:
+                        s["cache"] = cm.status(key).get("status") or "none"
+                    except Exception:
+                        pass
                 return sid, s
     import yt_dlp
-    opts = ytdlp_opts()
-    with yt_dlp.YoutubeDL(opts) as ydl:
-        info = ydl.extract_info(url, download=False)
+    try:
+        opts = ytdlp_opts()
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(url, download=False)
+    except Exception as e:
+        platform, can, vid, emb = vc.canonical(url)
+        key = cm.key_of(platform, vid)
+        if cm.lookup(platform, vid):
+            sid = uuid.uuid4().hex[:12]
+            meta = cm.get_meta(key) or {}
+            s = {"sid": sid, "url": url, "ts": time.time(), "title": meta.get("title") or "",
+                 "uploader": meta.get("uploader") or "", "duration": int(meta.get("duration") or 0),
+                 "platform": platform, "canonical_url": can, "vid": vid, "stream_url": "",
+                 "stream_ext": "mp4", "height": meta.get("quality") or 0,
+                 "referer": "https://www.bilibili.com/" if platform == "B站" else "",
+                 "audio_url": "", "subtitles": [], "autosubs": [],
+                 "cache_key": key, "cache_ready": True, "cache": "ready", "cache_size": meta.get("size", 0)}
+            paths = cm.serve_paths(key)
+            s["cache_video"], s["cache_audio"] = paths["video"], paths["audio"]
+            with LOCK:
+                SESSIONS[sid] = s
+            cm.touch(key)
+            log("resolve offline from cache", key)
+            return sid, s
+        raise
     if info.get("_type") == "playlist":
         info = (info.get("entries") or [info])[0]
     platform, can, vid, emb = vc.canonical(url)
@@ -86,9 +122,27 @@ def resolve(url):
         "subtitles": sorted((info.get("subtitles") or {}).keys()),
         "autosubs": sorted((info.get("automatic_captions") or {}).keys()),
     }
+    key = cm.key_of(platform, vid)
+    s["cache_key"] = key
+    s["cache_ready"] = False
+    if cm.lookup(platform, vid):
+        paths = cm.serve_paths(key)
+        meta = cm.get_meta(key) or {}
+        s.update({"cache_ready": True, "cache": "ready", "cache_size": meta.get("size", 0),
+                  "cache_video": paths["video"], "cache_audio": paths["audio"]})
+        cm.touch(key)
+    else:
+        st = cm.status(key)
+        s["cache"] = st.get("status") or "none"
+        if CONFIG["cache_policy"] != "never" and CONFIG["cache_dir"] and s.get("stream_url"):
+            try:
+                st = cm.start(s, s["stream_url"], s.get("audio_url"), s.get("height"))
+                s["cache"] = st.get("status") or "none"
+            except Exception as e:
+                log("cache start failed", repr(e)[:200])
     with LOCK:
         SESSIONS[sid] = s
-    log("resolve", platform, vid or "", s["title"][:40], "height", s["height"])
+    log("resolve", platform, vid or "", s["title"][:40], "height", s["height"], "cache", s.get("cache"))
     return sid, s
 
 
@@ -113,6 +167,10 @@ def public(s):
     out = {k: s[k] for k in ("sid", "url", "title", "uploader", "duration", "platform",
                               "canonical_url", "vid", "stream_ext", "height", "subtitles", "autosubs")}
     out["audio"] = bool(s.get("audio_url"))
+    out["cache"] = s.get("cache") or "none"
+    out["cached"] = bool(s.get("cache_ready"))
+    out["cache_size"] = s.get("cache_size", 0)
+    out["cache_key"] = s.get("cache_key", "")
     return out
 
 
@@ -133,9 +191,11 @@ def grab_frame_bytes(stream_url, referer, sec, fmt="jpg"):
     tmpdir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_tmp")
     os.makedirs(tmpdir, exist_ok=True)
     out = os.path.join(tmpdir, uuid.uuid4().hex + "." + ("png" if fmt == "png" else "jpg"))
-    headers = ["-user_agent", UA]
-    if referer:
-        headers += ["-headers", "Referer: %s\r\n" % referer]
+    headers = []
+    if str(stream_url).startswith("http"):
+        headers = ["-user_agent", UA]
+        if referer:
+            headers += ["-headers", "Referer: %s\r\n" % referer]
     q = [] if fmt == "png" else ["-q:v", "2"]
     cmd = [ff, "-y", "-hide_banner", "-loglevel", "error"] + headers + [
         "-ss", "%.3f" % float(sec), "-i", stream_url, "-frames:v", "1", "-pix_fmt", "rgb24"] + q + [out]
@@ -222,6 +282,42 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    def serve_file(self, path, ctype):
+        size = os.path.getsize(path)
+        rng = self.headers.get("Range")
+        start, end = 0, size - 1
+        if rng and rng.startswith("bytes="):
+            part = rng[6:].split(",")[0]
+            a, _, b = part.partition("-")
+            try:
+                if a:
+                    start = int(a)
+                    end = int(b) if b else size - 1
+                elif b:
+                    start = max(0, size - int(b))
+                    end = size - 1
+            except ValueError:
+                start, end = 0, size - 1
+        end = min(end, size - 1)
+        length = max(0, end - start + 1)
+        code = 206 if (rng and length != size) else 200
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Content-Length", str(length))
+        if code == 206:
+            self.send_header("Content-Range", "bytes %d-%d/%d" % (start, end, size))
+        self.end_headers()
+        with open(path, "rb") as f:
+            f.seek(start)
+            remain = length
+            while remain > 0:
+                chunk = f.read(min(256 * 1024, remain))
+                if not chunk:
+                    break
+                self.wfile.write(chunk)
+                remain -= len(chunk)
+
     def do_GET(self):
         u = urllib.parse.urlparse(self.path)
         q = urllib.parse.parse_qs(u.query)
@@ -237,7 +333,7 @@ class Handler(BaseHTTPRequestHandler):
                     data = f.read()
                 return self._bytes(data, "text/html; charset=utf-8")
             if path == "/health":
-                return self._json({"ok": True, "api": 3, "version": 1, "sessions": len(SESSIONS)})
+                return self._json({"ok": True, "api": 4, "version": 1, "sessions": len(SESSIONS)})
             if path == "/resolve":
                 try:
                     sid, s = resolve(q.get("url", [""])[0])
@@ -257,7 +353,8 @@ class Handler(BaseHTTPRequestHandler):
                 sec = float(q.get("t", ["0"])[0])
                 fmt = "png" if q.get("format", [CONFIG["frame_format"]])[0] == "png" else "jpg"
                 try:
-                    data = grab_frame_bytes(s["stream_url"], s["referer"], sec, fmt)
+                    src = s.get("cache_video") or s["stream_url"]
+                    data = grab_frame_bytes(src, s["referer"] if src.startswith("http") else "", sec, fmt)
                 except Exception as e:
                     log("frame failed sid=%s t=%s fmt=%s err=%s" % (sid, sec, fmt, repr(e)[:200]))
                     return self._json({"ok": False, "error": str(e)[:300]}, 500)
@@ -267,7 +364,43 @@ class Handler(BaseHTTPRequestHandler):
                 s = SESSIONS.get(sid)
                 if not s:
                     return self._json({"ok": False, "error": "会话过期"}, 404)
-                return self._json(fetch_subs(s["url"], q.get("langs", ["ai-zh,zh-CN,zh-Hans,zh,en"])[0]))
+                key = s.get("cache_key")
+                if key:
+                    cached_subs = cm.serve_paths(key).get("subs")
+                    if cached_subs and os.path.exists(cached_subs):
+                        try:
+                            with open(cached_subs, "r", encoding="utf-8") as f:
+                                data = json.load(f)
+                            return self._json({"ok": True, "lang": data.get("lang", ""),
+                                               "segments": data.get("segments", []), "cached": True})
+                        except (OSError, ValueError):
+                            pass
+                res = fetch_subs(s["url"], q.get("langs", ["ai-zh,zh-CN,zh-Hans,zh,en"])[0])
+                try:
+                    if key and res.get("ok"):
+                        cm.save_subs(key, res.get("segments") or [], res.get("lang", ""))
+                except Exception:
+                    pass
+                return self._json(res)
+            if path == "/cache/list":
+                out = cm.list_cache()
+                return self._json({"ok": True, "used": out["used"], "max": out["max"], "items": out["items"]})
+            if path == "/cache/clear":
+                for key in list(cm.load_index().keys()):
+                    cm.delete(key)
+                return self._json({"ok": True})
+            if path.startswith("/cache/delete/"):
+                return self._json({"ok": cm.delete(urllib.parse.unquote(path[len("/cache/delete/"):]))})
+            if path.startswith("/cache/status/"):
+                key = urllib.parse.unquote(path[len("/cache/status/"):])
+                return self._json({"ok": True, "key": key, **cm.status(key)})
+            if path == "/cache/start":
+                try:
+                    sid, s2 = resolve(q.get("url", [""])[0])
+                except Exception as e:
+                    return self._json({"ok": False, "error": str(e)[:300]}, 400)
+                key = s2.get("cache_key") or ""
+                return self._json({"ok": True, "key": key, **cm.status(key)})
             return self._json({"ok": False, "error": "not found"}, 404)
         except urllib.error.HTTPError as e:
             return self._json({"ok": False, "error": "上游 %s %s" % (e.code, e.reason)}, 502)
@@ -279,6 +412,10 @@ class Handler(BaseHTTPRequestHandler):
         s = SESSIONS.get(sid)
         if not s:
             return self._json({"ok": False, "error": "会话过期，请重新打开"}, 404)
+        if s.get("cache_ready"):
+            cached_path = s.get("cache_audio") if audio else s.get("cache_video")
+            if cached_path and os.path.exists(cached_path):
+                return self.serve_file(cached_path, "audio/mp4" if audio else "video/mp4")
         src_url = s.get("audio_url") if audio else s["stream_url"]
         if not src_url:
             return self._json({"ok": False, "error": "没有音频轨"}, 404)
@@ -328,12 +465,26 @@ def main():
     ap.add_argument("--proxy", default="")
     ap.add_argument("--max-height", type=int, default=1080)
     ap.add_argument("--token", default="")
+    ap.add_argument("--cache-dir", default="")
+    ap.add_argument("--cache-max-gb", type=float, default=5)
+    ap.add_argument("--cache-policy", default="always", choices=["always", "never"])
     ap.add_argument("--pid-file", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "media_server.pid"))
     args = ap.parse_args()
     CONFIG["cookies"] = args.cookies
     CONFIG["proxy"] = args.proxy
     CONFIG["max_height"] = args.max_height
     CONFIG["token"] = args.token
+    default_cache = os.environ.get("VC_CACHE_DIR") or (
+        r"E:\Obsidian\_video_cache" if os.name == "nt"
+        else os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "_video_cache"))
+    CONFIG["cache_dir"] = args.cache_dir or default_cache
+    CONFIG["cache_max_gb"] = args.cache_max_gb
+    CONFIG["cache_policy"] = args.cache_policy
+    try:
+        cm.init(CONFIG["cache_dir"], args.cache_max_gb, args.cache_policy, args.max_height)
+    except OSError as e:
+        log("cache init failed", e)
+        CONFIG["cache_dir"] = ""
     try:
         with open(args.pid_file, "w", encoding="utf-8") as f:
             f.write(str(os.getpid()))

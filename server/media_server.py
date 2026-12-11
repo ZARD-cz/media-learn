@@ -66,8 +66,12 @@ def resolve(url):
                 if key and cm.lookup(s.get("platform"), s.get("vid")):
                     paths = cm.serve_paths(key)
                     meta = cm.get_meta(key) or {}
-                    s.update({"cache_ready": True, "cache": "ready", "cache_size": meta.get("size", 0),
-                              "cache_video": paths["video"], "cache_audio": paths["audio"]})
+                    if paths.get("muxed"):
+                        s.update({"cache_ready": True, "cache": "ready", "cache_size": meta.get("size", 0),
+                                  "cache_video": paths["muxed"], "cache_audio": None, "audio_url": ""})
+                    else:
+                        s.update({"cache_ready": True, "cache": "ready", "cache_size": meta.get("size", 0),
+                                  "cache_video": paths["video"], "cache_audio": paths["audio"]})
                     cm.touch(key)
                 elif key:
                     try:
@@ -94,7 +98,12 @@ def resolve(url):
                  "audio_url": "", "subtitles": [], "autosubs": [],
                  "cache_key": key, "cache_ready": True, "cache": "ready", "cache_size": meta.get("size", 0)}
             paths = cm.serve_paths(key)
-            s["cache_video"], s["cache_audio"] = paths["video"], paths["audio"]
+            if paths.get("muxed"):
+                s["cache_video"] = paths["muxed"]
+                s["cache_audio"] = None
+                s["audio_url"] = ""
+            else:
+                s["cache_video"], s["cache_audio"] = paths["video"], paths["audio"]
             with LOCK:
                 SESSIONS[sid] = s
             cm.touch(key)
@@ -128,8 +137,12 @@ def resolve(url):
     if cm.lookup(platform, vid):
         paths = cm.serve_paths(key)
         meta = cm.get_meta(key) or {}
-        s.update({"cache_ready": True, "cache": "ready", "cache_size": meta.get("size", 0),
-                  "cache_video": paths["video"], "cache_audio": paths["audio"]})
+        if paths.get("muxed"):
+            s.update({"cache_ready": True, "cache": "ready", "cache_size": meta.get("size", 0),
+                      "cache_video": paths["muxed"], "cache_audio": None, "audio_url": ""})
+        else:
+            s.update({"cache_ready": True, "cache": "ready", "cache_size": meta.get("size", 0),
+                      "cache_video": paths["video"], "cache_audio": paths["audio"]})
         cm.touch(key)
     else:
         st = cm.status(key)

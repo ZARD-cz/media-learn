@@ -109,7 +109,7 @@ class VideoPlayerView extends ItemView {
     this.register(() => { if (this._cachePoll) clearInterval(this._cachePoll); });
     status.remove();
     const v = stage.createEl('video', { cls: 'vc-video' });
-    v.controls = true; v.autoplay = true;
+    v.controls = true; v.autoplay = true; v.preload = 'auto';
     v.src = API_BASE + '/stream/' + s.sid + (API_TOKEN ? ('?token=' + encodeURIComponent(API_TOKEN)) : '');
     v.onerror = () => { status.setText('视频加载失败（直链可能过期，重开播放器）'); };
     v.ontimeupdate = () => {
@@ -127,10 +127,28 @@ class VideoPlayerView extends ItemView {
       v.onseeked = () => { au.currentTime = v.currentTime; };
     }
     const resume = () => {
-      if (!this.wantPlay) return;
-      if (this.video && this.video.paused) { const r = this.video.play(); if (r && r.catch) r.catch(() => {}); }
-      if (this.audio && this.audio.paused) { const q = this.audio.play(); if (q && q.catch) q.catch(() => {}); }
+      const v0 = this.video;
+      if (!v0 || !this.wantPlay) return;
+      if (v0.paused) { const r = v0.play(); if (r && r.catch) r.catch(() => {}); }
+      const au = this.audio;
+      if (!au) return;
+      if (v0.paused || v0.readyState < 2) {
+        if (!au.paused) au.pause();
+        return;
+      }
+      if (au.paused) {
+        au.currentTime = v0.currentTime;
+        const q = au.play(); if (q && q.catch) q.catch(() => {});
+      } else if (Math.abs(au.currentTime - v0.currentTime) > 0.5) {
+        au.currentTime = v0.currentTime;
+      }
     };
+    v.addEventListener('waiting', () => { if (this.audio && !this.audio.paused) this.audio.pause(); });
+    v.addEventListener('stalled', () => { if (this.audio && !this.audio.paused) this.audio.pause(); });
+    v.addEventListener('seeking', () => { if (this.audio && !this.audio.paused) this.audio.pause(); });
+    v.addEventListener('playing', () => resume());
+    v.addEventListener('canplay', () => { if (this.wantPlay) resume(); });
+    v.addEventListener('seeked', () => { if (this.audio) this.audio.currentTime = v.currentTime; if (this.wantPlay) resume(); });
     v.onplay = () => {
       this.wantPlay = true;
       if (this.audio) { this.audio.currentTime = v.currentTime; const r = this.audio.play(); if (r && r.catch) r.catch(() => {}); }

@@ -8,7 +8,7 @@ r"""视频缓存管理：下载视频轨/音频轨到库外缓存目录，支持
   <cache>/<平台>-<vid>/audio.m4a
   <cache>/<平台>-<vid>/subs.json
 """
-import os, json, time, threading, shutil, urllib.request, urllib.error
+import os, json, time, threading, shutil, subprocess, urllib.request, urllib.error
 
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36"
 _LOCK = threading.RLock()
@@ -98,7 +98,9 @@ def serve_paths(key):
     video = os.path.join(d, "video.mp4")
     audio = os.path.join(d, "audio.m4a")
     subs = os.path.join(d, "subs.json")
+    muxed = os.path.join(d, "muxed.mp4")
     return {
+        "muxed": muxed if os.path.exists(muxed) else None,
         "video": video if os.path.exists(video) else None,
         "audio": audio if os.path.exists(audio) else None,
         "subs": subs if os.path.exists(subs) else None,
@@ -123,6 +125,23 @@ def status(key):
     if is_ready(key):
         return {"status": "ready", "size": m.get("size", 0), "progress": 1.0}
     return {"status": "none", "size": 0, "progress": 0.0}
+
+
+def _mux(vpath, apath, out):
+    """把视频轨+音频轨合并为单文件，播放端就不需要双轨同步了。"""
+    try:
+        import video_common as vc
+        ff = vc.ffmpeg_path()
+        flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+        r = subprocess.run([ff, "-y", "-hide_banner", "-loglevel", "error",
+                            "-i", vpath, "-i", apath, "-c", "copy", "-movflags", "+faststart", out],
+                           capture_output=True, timeout=300, creationflags=flags)
+        if r.returncode == 0 and os.path.exists(out) and os.path.getsize(out) > 1024:
+            return True
+        log("mux failed", r.stderr.decode("utf-8", "replace")[-200:])
+    except Exception as e:
+        log("mux error", repr(e)[:200])
+    return False
 
 
 def _download(url, dest, referer, on_progress=None):
@@ -200,7 +219,10 @@ def _worker(key, session, video_url, audio_url):
             apath = os.path.join(d, "audio.m4a")
             asize = _download(audio_url, apath, referer)
         meta = get_meta(key) or {}
-        meta.update({"status": "ready", "video_size": vsize, "audio_size": asize,
+        muxed = False
+        if asize:
+            muxed = _mux(vpath, os.path.join(d, "audio.m4a"), os.path.join(d, "muxed.mp4"))
+        meta.update({"status": "ready", "video_size": vsize, "audio_size": asize, "muxed": muxed,
                      "size": vsize + asize, "cached_at": meta.get("cached_at") or int(time.time())})
         _write(os.path.join(d, "meta.json"), meta)
         idx = load_index()
